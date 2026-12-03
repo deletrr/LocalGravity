@@ -35,6 +35,16 @@ for _d in (DATA_DIR, SKILLS_DIR, SCREENSHOTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 
+def _recommended_cpu_threads() -> int:
+    """Target physical core count (optimal for llama.cpp on Ryzen SMT) while process runs at BELOW_NORMAL priority."""
+    try:
+        import psutil
+        phys = psutil.cpu_count(logical=False) or (os.cpu_count() or 8) // 2
+    except Exception:
+        phys = max(2, (os.cpu_count() or 8) // 2)
+    return max(2, phys)
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "ollama_url": "http://127.0.0.1:11434",
     "default_model": "",
@@ -44,7 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "temperature": 0.3,
     "num_ctx": 16384,
     "num_gpu": -1,
-    "num_thread": os.cpu_count() or 8,
+    "num_thread": _recommended_cpu_threads(),
     "keep_alive": "15m",
     "flash_attention": True,
     "kv_cache_type": "q8_0",

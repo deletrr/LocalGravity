@@ -22,7 +22,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 ## 2. Instalacao e Como Executar
 
 ### Opcao A - Usando o Release Compilado (Mais Rapido)
-1. Baixe o arquivo `LocalGravity-v1.0.2-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
+1. Baixe o arquivo `LocalGravity-v1.0.3-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
 2. Extraia o conteudo em uma pasta de sua preferencia (ex: `C:\Users\SeuUsuario\Desktop\LocalGravity`).
 3. Certifique-se de ter o **Ollama** instalado e ao menos um modelo baixado, por exemplo:
    ```powershell
@@ -132,6 +132,7 @@ Todas as avaliacoes feitas nos botoes **Curtir** e **Nao Curtir** (junto com not
 12. `file-office-master`: leitura e processamento de PDF, Word, Excel, CSV e organizacao de arquivos.
 13. `vision-analysis`: analise visual de capturas de tela e imagens usando modelos multimodais.
 14. `pc-performance`: diagnostico de CPU, RAM, GPUs e otimizacao do Ollama.
+15. `gpu-cpu-scheduler-optimizer`: distribuicao avancada multi-GPU (`LLAMA_ARG_FIT_TARGET` assimetrico, `OLLAMA_SCHED_SPREAD`), controle de threads em CPUs Ryzen SMT e prioridade `BelowNormal` no Windows.
 
 ---
 

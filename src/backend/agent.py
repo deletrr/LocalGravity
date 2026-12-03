@@ -314,7 +314,8 @@ async def run_agent_stream(
     options: dict[str, Any] = {
         "temperature": float(cfg.get("temperature", 0.3)),
         "num_ctx": int(cfg.get("num_ctx", 16384)),
-        "num_thread": int(cfg.get("num_thread", os.cpu_count() or 8)),
+        "num_batch": 1024,
+        "num_thread": int(cfg.get("num_thread", 8)),
     }
     raw_num_gpu = int(cfg.get("num_gpu", -1))
     # Only pass explicit num_gpu when user sets a manual layer count (0..998).

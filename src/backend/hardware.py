@@ -303,13 +303,26 @@ def start_ollama_optimized(force_restart: bool = False) -> dict[str, Any]:
     kv = cfg.get("kv_cache_type", "q8_0")
     if kv:
         env["OLLAMA_KV_CACHE_TYPE"] = kv
-    env["OLLAMA_NUM_PARALLEL"] = "2"
-    env["OLLAMA_MAX_LOADED_MODELS"] = "2"
+    # Maximize VRAM available for the active model so layers stay on GPUs instead of spilling to CPU:
+    # - NUM_PARALLEL=1 avoids doubling KV cache reservation in VRAM
+    # - MAX_LOADED_MODELS=1 frees VRAM immediately when switching models
+    # - SCHED_SPREAD=1 spreads layers evenly across multiple GPUs (e.g. 2x 8GB = 16GB VRAM)
+    env["OLLAMA_NUM_PARALLEL"] = "1"
+    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
     env["OLLAMA_KEEP_ALIVE"] = str(cfg.get("keep_alive", "15m"))
+    env["OLLAMA_GPU_OVERHEAD"] = "268435456"
 
     gpus = get_gpu_stats()
     if len(gpus) > 1:
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g["index"]) for g in gpus)
+        env["OLLAMA_SCHED_SPREAD"] = "1"
+        # Asymmetric per-GPU fit target: GPU 0 drives Windows display (~1280 MiB headroom),
+        # secondary headless GPUs keep only 256 MiB margin to maximize GPU layer offload!
+        targets = ["1280"] + ["256"] * (len(gpus) - 1)
+        env["LLAMA_ARG_FIT_TARGET"] = ",".join(targets)
+    else:
+        env["LLAMA_ARG_FIT_TARGET"] = "1024"
+    # Let Ollama auto-discover all GPUs natively without CUDA_VISIBLE_DEVICES override warning
+    env.pop("CUDA_VISIBLE_DEVICES", None)
 
     # Write clean live output to server.log so Ollama Log shows this clean session without stale bind errors
     log_path = Path(os.path.expandvars(r"%LOCALAPPDATA%\Ollama\server.log"))
@@ -321,8 +334,9 @@ def start_ollama_optimized(force_restart: bool = False) -> dict[str, Any]:
         log_handle = subprocess.DEVNULL
 
     try:
-        # IMPORTANT on Windows: NEVER combine CREATE_NO_WINDOW with DETACHED_PROCESS
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        # IMPORTANT on Windows: NEVER combine CREATE_NO_WINDOW with DETACHED_PROCESS.
+        # BELOW_NORMAL_PRIORITY_CLASS keeps Windows & user work smooth even during heavy hybrid offload.
+        creationflags = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
         subprocess.Popen(
             [exe, "serve"],
             env=env,

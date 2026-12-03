@@ -269,7 +269,7 @@
               <label class="field-label">
                 <span class="label-row">
                   <span>Threads CPU (num_thread)</span>
-                  <span class="help-tip" tabindex="0" data-tip="Quantidade de threads do processador usadas para processamento em CPU e preparacao de dados. Recomenda-se manter igual ao numero de threads logicos do seu processador.">?</span>
+                  <span class="help-tip" tabindex="0" data-tip="Quantidade maxima de threads do processador usadas quando alguma camada precisa rodar na CPU. Recomenda-se usar menos que o total logico (ex: 6 em CPU 8C/16T) para evitar CPU em 100% e manter o PC fluido alimentando as GPUs.">?</span>
                 </span>
                 <input id="cfgNumThread" type="number" min="1" max="64" />
               </label>
