@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -13,23 +13,15 @@
       <div class="topbar-left">
         <div class="brand">
           <svg class="brand-icon" viewBox="0 0 24 24" fill="none">
-            <circle cx="12" cy="12" r="9" stroke="url(#g1)" stroke-width="2"/>
-            <ellipse cx="12" cy="12" rx="11" ry="4.2" transform="rotate(-28 12 12)" stroke="url(#g2)" stroke-width="1.6"/>
-            <circle cx="12" cy="12" r="2.6" fill="#38bdf8"/>
-            <defs>
-              <linearGradient id="g1" x1="3" y1="3" x2="21" y2="21">
-                <stop stop-color="#818cf8"/><stop offset="1" stop-color="#38bdf8"/>
-              </linearGradient>
-              <linearGradient id="g2" x1="1" y1="12" x2="23" y2="12">
-                <stop stop-color="#a855f7"/><stop offset="1" stop-color="#22d3ee"/>
-              </linearGradient>
-            </defs>
+            <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.6" opacity="0.85"/>
+            <ellipse cx="12" cy="12" rx="10.5" ry="3.8" transform="rotate(-26 12 12)" stroke="var(--accent)" stroke-width="1.6"/>
+            <circle cx="12" cy="12" r="2.3" fill="var(--accent)"/>
           </svg>
           <span class="brand-name">LocalGravity</span>
         </div>
 
         <button id="btnPickWorkspace" class="pill-btn workspace-pill" title="Alterar pasta de trabalho (Workspace)">
-          <span class="tag-prefix">Pasta:</span>
+          <span class="tag-prefix">Pasta</span>
           <span id="workspaceLabel">Carregando...</span>
         </button>
       </div>
@@ -54,6 +46,36 @@
           <span id="hwSummary">GPU -- | CPU -- | RAM --</span>
         </button>
         <button id="btnToggleInspector" class="pill-btn active" title="Mostrar ou ocultar Painel Direito">Painel</button>
+        <div class="design-menu-anchor">
+          <button id="btnDesignMenu" class="pill-btn" title="Configuracoes de Design (Tema e Fontes)">Design</button>
+          <div id="designPopover" class="design-popover hidden">
+            <div class="popover-head">
+              <strong>Configuracoes de Design</strong>
+              <button id="btnResetDesign" class="mini-btn">Padrao</button>
+            </div>
+            <div class="design-group">
+              <span class="design-label">Tema da Interface</span>
+              <div class="segmented-row">
+                <button id="btnThemeDark" class="seg-btn active" data-theme-val="dark">Escuro</button>
+                <button id="btnThemeLight" class="seg-btn" data-theme-val="light">Claro</button>
+              </div>
+            </div>
+            <div class="design-group">
+              <div class="label-row">
+                <span class="design-label">Tamanho da Fonte (UI)</span>
+                <span id="uiFontSizeVal" class="muted-label">13.5px</span>
+              </div>
+              <input id="rngUiFont" type="range" min="11.5" max="17" step="0.5" value="13.5" />
+            </div>
+            <div class="design-group">
+              <div class="label-row">
+                <span class="design-label">Tamanho da Fonte (Codigo)</span>
+                <span id="codeFontSizeVal" class="muted-label">12.5px</span>
+              </div>
+              <input id="rngCodeFont" type="range" min="11" max="16" step="0.5" value="12.5" />
+            </div>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -94,7 +116,7 @@
       </aside>
 
       <!-- CENTER CHAT AREA -->
-      <main class="chat-pane">
+      <main id="chatPane" class="chat-pane">
         <div id="messagesContainer" class="messages-scroll">
           <!-- Welcome screen or messages injected here -->
         </div>
@@ -127,25 +149,50 @@
         </div>
       </main>
 
-      <!-- RIGHT INSPECTOR PANEL -->
+      <!-- RIGHT INSPECTOR PANEL (ANTIGRAVITY STYLE) -->
       <aside id="inspectorPanel" class="inspector">
-        <div class="sidebar-tabs">
-          <button class="insp-tab active" data-tab="editor">Editor</button>
+        <div class="sidebar-tabs inspector-top-tabs">
+          <button class="insp-tab active" data-tab="editor">Projeto</button>
           <button class="insp-tab" data-tab="terminal">Terminal</button>
           <button class="insp-tab" data-tab="ollama">Ollama Log</button>
           <button class="insp-tab" data-tab="hardware">Hardware</button>
+          <button id="btnExpandInspector" class="mini-btn expand-btn" title="Expandir ou restaurar painel">Expandir</button>
         </div>
 
-        <!-- INSPECTOR: EDITOR -->
-        <div id="insp-editor" class="insp-panel active">
-          <div class="panel-toolbar">
-            <span id="editorFilePath" class="path-crumb inline">Nenhum arquivo aberto</span>
-            <div class="btn-row">
-              <button id="btnSendFileToChat" class="mini-btn" title="Referenciar este arquivo no chat">Enviar ao Chat</button>
-              <button id="btnSaveFile" class="mini-btn accent">Salvar</button>
+        <!-- INSPECTOR: ANTIGRAVITY PROJECT FILES & TASKS VIEWER -->
+        <div id="insp-editor" class="insp-panel active project-viewer-panel">
+          <!-- OPEN TABS STRIP -->
+          <div class="ag-tabs-bar">
+            <div id="openTabsStrip" class="ag-tabs-strip"></div>
+            <button id="btnToggleConvSidebar" class="mini-btn" title="Mostrar ou ocultar lista de arquivos e tarefas da conversa">Lista</button>
+          </div>
+
+          <!-- SPLIT VIEWER: LEFT FILE/TASK VIEWER + RIGHT CONVERSATION FILES & TASKS LIST -->
+          <div class="ag-split-body">
+            <div class="ag-viewer-main">
+              <div class="panel-toolbar ag-viewer-header">
+                <span id="editorFilePath" class="path-crumb inline">Nenhum arquivo ou tarefa selecionada</span>
+                <div class="btn-row">
+                  <button id="btnReloadFile" class="mini-btn" title="Recarregar do disco">Recarregar</button>
+                  <button id="btnSendFileToChat" class="mini-btn" title="Referenciar este arquivo no chat">Chat</button>
+                  <button id="btnSaveFile" class="mini-btn accent">Salvar</button>
+                </div>
+              </div>
+              <textarea id="editorTextarea" class="code-editor" spellcheck="false" placeholder="Selecione um arquivo do projeto ou uma tarefa executada na lista ao lado para visualizar ou editar..."></textarea>
+              <pre id="taskOutputViewer" class="term-output hidden"></pre>
+            </div>
+
+            <div id="convActivitySidebar" class="ag-activity-sidebar">
+              <div class="ag-section-title">Arquivos da Conversa</div>
+              <div id="convFilesList" class="ag-item-list">
+                <div class="muted-label empty-hint">Nenhum arquivo alterado nesta conversa.</div>
+              </div>
+              <div class="ag-section-title" style="margin-top:8px;">Tarefas Executadas</div>
+              <div id="convTasksList" class="ag-item-list">
+                <div class="muted-label empty-hint">Nenhuma tarefa registrada ainda.</div>
+              </div>
             </div>
           </div>
-          <textarea id="editorTextarea" class="code-editor" spellcheck="false" placeholder="Clique em um arquivo no explorador a esquerda para visualizar ou editar aqui..."></textarea>
         </div>
 
         <!-- INSPECTOR: TERMINAL -->

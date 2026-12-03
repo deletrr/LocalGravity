@@ -268,18 +268,30 @@ def find_ollama_executable() -> str | None:
     return None
 
 
-def start_ollama_optimized() -> dict[str, Any]:
-    """Start local Ollama server tuned for full PC hardware capacity (multi-GPU + Flash Attention + Q8 KV)."""
+def start_ollama_optimized(force_restart: bool = False) -> dict[str, Any]:
+    """Start (or cleanly restart) local Ollama server tuned for full PC hardware capacity without port conflicts."""
     cfg = load_config()
     url = str(cfg.get("ollama_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434"
-    if is_ollama_running(url):
-        return {"ok": True, "already_running": True, "message": f"Servidor Ollama conectado em {url}."}
 
     if not _is_local_ollama_url(url):
+        if is_ollama_running(url):
+            return {"ok": True, "already_running": True, "message": f"Servidor Ollama conectado em {url}."}
         return {
             "ok": False,
             "message": f"Nao foi possivel conectar ao servidor remoto {url}. Verifique o IP, porta e firewall.",
         }
+
+    if force_restart:
+        stop_local_ollama()
+        # Wait until port 11434 is completely released so there is never a bind loop
+        import socket as _sock
+        for _ in range(25):
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+                if s.connect_ex(("127.0.0.1", 11434)) != 0:
+                    break
+            time.sleep(0.15)
+    elif is_ollama_running(url):
+        return {"ok": True, "already_running": True, "message": f"Servidor Ollama conectado em {url}."}
 
     exe = find_ollama_executable()
     if not exe:
@@ -299,15 +311,23 @@ def start_ollama_optimized() -> dict[str, Any]:
     if len(gpus) > 1:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g["index"]) for g in gpus)
 
+    # Write clean live output to server.log so Ollama Log shows this clean session without stale bind errors
+    log_path = Path(os.path.expandvars(r"%LOCALAPPDATA%\Ollama\server.log"))
+    log_handle: Any = subprocess.DEVNULL
     try:
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = open(log_path, "w", encoding="utf-8", errors="replace")
+    except Exception:
+        log_handle = subprocess.DEVNULL
+
+    try:
+        # IMPORTANT on Windows: NEVER combine CREATE_NO_WINDOW with DETACHED_PROCESS
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         subprocess.Popen(
             [exe, "serve"],
             env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=log_handle,
             stdin=subprocess.DEVNULL,
             creationflags=creationflags,
             startupinfo=_hidden_startupinfo(),
@@ -315,13 +335,12 @@ def start_ollama_optimized() -> dict[str, Any]:
     except Exception as e:
         return {"ok": False, "message": f"Erro ao iniciar Ollama: {e}"}
 
-    for _ in range(25):
+    for _ in range(30):
         if is_ollama_running(url):
-            return {
-                "ok": True,
-                "already_running": False,
-                "message": f"Ollama iniciado com aceleracao maxima ({len(gpus)} GPU(s), Flash Attention, KV {kv}).",
-            }
+            get_hardware_snapshot(force=True)
+            msg = f"Ollama iniciado limpo ({len(gpus)} GPU(s), Flash Attention, KV {kv})."
+            log_ollama_activity(msg)
+            return {"ok": True, "already_running": False, "message": msg}
         time.sleep(0.35)
 
     return {"ok": False, "message": "Ollama foi iniciado mas ainda nao respondeu na porta 11434."}

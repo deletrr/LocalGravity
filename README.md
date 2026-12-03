@@ -15,14 +15,14 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 ### Hardware Recomendado
 - **Minimo**: CPU 4 nucleos, 8 GB de RAM (modelos 3B a 7B).
 - **Recomendado**: CPU 8+ nucleos, 16 a 32 GB de RAM e GPU dedicada com 8 GB ou mais de VRAM (modelos 9B a 14B).
-- **Multi-GPU**: suporta sistemas com multiplas GPUs (por exemplo, 2x NVIDIA RTX 2070 = 16 GB VRAM total), aproveitando `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=2` e `OLLAMA_NUM_PARALLEL=2`.
+- **Multi-GPU**: suporta sistemas com multiplas GPUs (por exemplo, 2x NVIDIA GTX 1070 = 16 GB VRAM total), aproveitando `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=2` e `OLLAMA_NUM_PARALLEL=2`.
 
 ---
 
 ## 2. Instalacao e Como Executar
 
 ### Opcao A - Usando o Release Compilado (Mais Rapido)
-1. Baixe o arquivo `LocalGravity-v1.0.0-win64.zip` na pagina de **Releases** deste repositorio.
+1. Baixe o arquivo `LocalGravity-v1.0.1-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
 2. Extraia o conteudo em uma pasta de sua preferencia (ex: `C:\Users\SeuUsuario\Desktop\LocalGravity`).
 3. Certifique-se de ter o **Ollama** instalado e ao menos um modelo baixado, por exemplo:
    ```powershell

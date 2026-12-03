@@ -8,7 +8,228 @@ const state = {
   pendingImages: [], // [{name, b64}]
   isStreaming: false,
   pinnedTooltipEl: null,
+  openTabs: [], // [{id, type: 'file'|'task', title, path, content, ok}]
+  activeTabId: null,
+  convFiles: [], // [{path, name, action}]
+  convTasks: [], // [{id, name, label, ok, output, arguments}]
 };
+
+const DESIGN_DEFAULTS = { theme: "dark", uiFont: 13.5, codeFont: 12.5 };
+
+function loadDesignPrefs() {
+  let prefs = { ...DESIGN_DEFAULTS };
+  try {
+    const raw = localStorage.getItem("localgravity_design");
+    if (raw) prefs = { ...prefs, ...JSON.parse(raw) };
+  } catch (_) {}
+  applyDesignPrefs(prefs, false);
+}
+
+function applyDesignPrefs(prefs, save = true) {
+  const theme = prefs.theme === "light" ? "light" : "dark";
+  const uiFont = Number(prefs.uiFont) || 13.5;
+  const codeFont = Number(prefs.codeFont) || 12.5;
+  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.style.setProperty("--ui-font-size", `${uiFont}px`);
+  document.documentElement.style.setProperty("--code-font-size", `${codeFont}px`);
+
+  if ($("btnThemeDark")) $("btnThemeDark").classList.toggle("active", theme === "dark");
+  if ($("btnThemeLight")) $("btnThemeLight").classList.toggle("active", theme === "light");
+  if ($("rngUiFont")) $("rngUiFont").value = String(uiFont);
+  if ($("uiFontSizeVal")) $("uiFontSizeVal").textContent = `${uiFont}px`;
+  if ($("rngCodeFont")) $("rngCodeFont").value = String(codeFont);
+  if ($("codeFontSizeVal")) $("codeFontSizeVal").textContent = `${codeFont}px`;
+
+  if (save) {
+    try {
+      localStorage.setItem("localgravity_design", JSON.stringify({ theme, uiFont, codeFont }));
+    } catch (_) {}
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity-style Conversation Files & Tasks Viewer (Tabs + Activity List)
+// ---------------------------------------------------------------------------
+
+function normalizeFilePath(p) {
+  if (!p) return "";
+  const s = String(p).trim();
+  if (/^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("\\\\")) return s;
+  const base = (state.workspace || "").replace(/[\\/]+$/, "");
+  return base ? `${base}\\${s.replace(/^[.\\/]+/, "").replace(/\//g, "\\")}` : s;
+}
+
+function registerConversationToolRecord(tc) {
+  if (!tc || !tc.name) return;
+  const args = tc.arguments || {};
+  const tname = tc.name;
+
+  // Track files touched in this conversation
+  if (["write_file", "edit_file", "read_file", "download_file"].includes(tname)) {
+    const rawPath = args.path || args.destination || "";
+    if (rawPath) {
+      const fullPath = normalizeFilePath(rawPath);
+      const name = fullPath.split(/[\\/]/).pop() || fullPath;
+      const existing = state.convFiles.find((f) => f.path.toLowerCase() === fullPath.toLowerCase());
+      if (!existing) {
+        state.convFiles.unshift({ path: fullPath, name, action: tname });
+      } else {
+        existing.action = tname;
+      }
+    }
+  }
+
+  // Track task/tool execution
+  const labelArg = args.command || args.query || args.url || args.path || args.role || "";
+  const shortLabel = labelArg ? `${tname}: ${String(labelArg).slice(0, 48)}` : tname;
+  const taskId = tc.id || `task_${state.convTasks.length}_${Date.now()}`;
+  const existingTask = state.convTasks.find((t) => t.id === taskId);
+  const taskObj = {
+    id: taskId,
+    name: tname,
+    label: shortLabel,
+    ok: tc.ok !== false,
+    arguments: args,
+    output: tc.output || "",
+  };
+  if (existingTask) {
+    Object.assign(existingTask, taskObj);
+  } else {
+    state.convTasks.unshift(taskObj);
+  }
+  renderConversationActivity();
+}
+
+function rebuildConversationActivityFromMessages(msgs) {
+  state.convFiles = [];
+  state.convTasks = [];
+  (msgs || []).forEach((m) => {
+    (m.tool_calls || []).forEach((tc) => registerConversationToolRecord(tc));
+  });
+  renderConversationActivity();
+}
+
+function renderConversationActivity() {
+  const filesEl = $("convFilesList");
+  const tasksEl = $("convTasksList");
+  if (!filesEl || !tasksEl) return;
+
+  if (!state.convFiles.length) {
+    filesEl.innerHTML = '<div class="muted-label empty-hint">Nenhum arquivo alterado nesta conversa.</div>';
+  } else {
+    filesEl.innerHTML = "";
+    state.convFiles.forEach((f) => {
+      const item = document.createElement("div");
+      const isActive = state.activeTabId === `file:${f.path}`;
+      item.className = "ag-item" + (isActive ? " active" : "");
+      item.title = `${f.path} (${f.action})`;
+      item.innerHTML = `<span class="ag-dot file"></span><span class="ag-item-label">${escapeHtml(f.name)}</span>`;
+      item.onclick = () => openFileInEditor(f.path);
+      filesEl.appendChild(item);
+    });
+  }
+
+  if (!state.convTasks.length) {
+    tasksEl.innerHTML = '<div class="muted-label empty-hint">Nenhuma tarefa registrada ainda.</div>';
+  } else {
+    tasksEl.innerHTML = "";
+    state.convTasks.slice(0, 40).forEach((t) => {
+      const item = document.createElement("div");
+      const isActive = state.activeTabId === `task:${t.id}`;
+      item.className = "ag-item" + (isActive ? " active" : "");
+      item.title = t.label;
+      item.innerHTML = `<span class="ag-dot ${t.ok ? "ok" : "err"}"></span><span class="ag-item-label">${escapeHtml(t.label)}</span>`;
+      item.onclick = () => openTaskInViewer(t);
+      tasksEl.appendChild(item);
+    });
+  }
+}
+
+function renderOpenTabs() {
+  const strip = $("openTabsStrip");
+  if (!strip) return;
+  strip.innerHTML = "";
+  state.openTabs.forEach((tab) => {
+    const el = document.createElement("div");
+    el.className = "ag-tab" + (tab.id === state.activeTabId ? " active" : "");
+    el.title = tab.path || tab.title;
+    el.innerHTML = `<span class="ag-tab-name">${escapeHtml(tab.title)}</span><button class="ag-tab-close" title="Fechar aba">x</button>`;
+    el.onclick = (e) => {
+      if (e.target.classList.contains("ag-tab-close")) return;
+      activateTab(tab.id);
+    };
+    el.querySelector(".ag-tab-close").onclick = (e) => {
+      e.stopPropagation();
+      closeTab(tab.id);
+    };
+    strip.appendChild(el);
+  });
+}
+
+function activateTab(tabId) {
+  const tab = state.openTabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  state.activeTabId = tabId;
+  renderOpenTabs();
+  renderConversationActivity();
+
+  if (tab.type === "file") {
+    state.editingFilePath = tab.path;
+    $("editorFilePath").textContent = tab.title;
+    $("editorFilePath").title = tab.path;
+    $("editorTextarea").value = tab.content || "";
+    $("editorTextarea").classList.remove("hidden");
+    $("taskOutputViewer").classList.add("hidden");
+    $("btnSaveFile").classList.remove("hidden");
+    $("btnReloadFile").classList.remove("hidden");
+    $("btnSendFileToChat").classList.remove("hidden");
+  } else {
+    state.editingFilePath = null;
+    $("editorFilePath").textContent = tab.title;
+    $("editorFilePath").title = tab.title;
+    $("taskOutputViewer").textContent = tab.content || "";
+    $("editorTextarea").classList.add("hidden");
+    $("taskOutputViewer").classList.remove("hidden");
+    $("btnSaveFile").classList.add("hidden");
+    $("btnReloadFile").classList.add("hidden");
+    $("btnSendFileToChat").classList.add("hidden");
+  }
+}
+
+function closeTab(tabId) {
+  const idx = state.openTabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) return;
+  state.openTabs.splice(idx, 1);
+  if (state.activeTabId === tabId) {
+    const next = state.openTabs[idx] || state.openTabs[idx - 1];
+    if (next) {
+      activateTab(next.id);
+    } else {
+      state.activeTabId = null;
+      state.editingFilePath = null;
+      $("editorFilePath").textContent = "Nenhum arquivo ou tarefa selecionada";
+      $("editorTextarea").value = "";
+      $("editorTextarea").classList.remove("hidden");
+      $("taskOutputViewer").classList.add("hidden");
+    }
+  }
+  renderOpenTabs();
+  renderConversationActivity();
+}
+
+function openTaskInViewer(task) {
+  const tabId = `task:${task.id}`;
+  const body = `TAREFA: ${task.name}\nSTATUS: ${task.ok ? "OK" : "ERRO"}\n\nARGUMENTOS:\n${JSON.stringify(task.arguments || {}, null, 2)}\n\nSAIDA:\n${task.output || "(sem saida)"}`;
+  const existing = state.openTabs.find((t) => t.id === tabId);
+  if (existing) {
+    existing.content = body;
+  } else {
+    state.openTabs.push({ id: tabId, type: "task", title: task.label.slice(0, 32), content: body });
+  }
+  $("inspectorPanel").classList.remove("hidden");
+  switchInspectorTab("editor");
+  activateTab(tabId);
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -257,6 +478,7 @@ let hwRefreshing = false;
 
 async function init() {
   debugLog("init() iniciado");
+  loadDesignPrefs();
   bindEvents();
   initTooltips();
   renderWelcome();
@@ -367,20 +589,32 @@ async function refreshHardware() {
   try {
     const hw = await api("/api/hardware");
     const dot = $("ollamaDot");
+    const wasOffline = dot.classList.contains("offline");
     dot.className = "status-dot " + (hw.ollama_running ? "online" : "offline");
+    if (hw.ollama_running && (wasOffline || !$("modelSelect").value)) {
+      refreshModels();
+    }
 
     const vramStr = hw.gpus.length
       ? `VRAM ${hw.used_vram_gb.toFixed(1)}/${hw.total_vram_gb.toFixed(0)}GB (${hw.gpus.length}x GPU)`
       : "CPU Only";
     $("hwSummary").textContent = `${vramStr} | CPU ${Math.round(hw.cpu_percent)}% | RAM ${hw.ram_used_gb.toFixed(1)}/${hw.ram_total_gb.toFixed(0)}GB`;
 
+    const gpuVendorLabel = (rawName) => {
+      const n = String(rawName || "").toLowerCase();
+      if (n.includes("nvidia") || n.includes("geforce") || n.includes("rtx") || n.includes("gtx")) return "NVIDIA";
+      if (n.includes("amd") || n.includes("radeon")) return "AMD";
+      if (n.includes("intel") || n.includes("arc")) return "Intel";
+      return "GPU";
+    };
     const cards = [];
-    hw.gpus.forEach((g) => {
+    hw.gpus.forEach((g, idx) => {
       const pct = g.vram_total_mb ? Math.round((g.vram_used_mb / g.vram_total_mb) * 100) : 0;
+      const vendor = gpuVendorLabel(g.name);
       cards.push(`
         <div class="hw-bar-card">
           <div class="hw-bar-head">
-            <span>GPU ${g.index}: ${escapeHtml(g.name)} (${Math.round(g.temp_c)} C)</span>
+            <span>GPU ${idx + 1}: ${vendor} (${Math.round(g.temp_c)} C)</span>
             <span>${(g.vram_used_mb / 1024).toFixed(2)} / ${(g.vram_total_mb / 1024).toFixed(1)} GB (${pct}%)</span>
           </div>
           <div class="hw-bar-track"><div class="hw-bar-fill" style="width:${pct}%"></div></div>
@@ -455,6 +689,9 @@ async function createNewChat() {
     }),
   });
   state.currentConvId = conv.id;
+  state.convFiles = [];
+  state.convTasks = [];
+  renderConversationActivity();
   await refreshConversations();
   renderWelcome();
   $("promptInput").focus();
@@ -479,6 +716,7 @@ async function openConversation(cid) {
     }
     appendMessageUI(m, lastUserPrompt, lastUserMsgId);
   });
+  rebuildConversationActivityFromMessages(msgs);
   box.scrollTop = box.scrollHeight;
 }
 
@@ -813,6 +1051,7 @@ async function sendMessage() {
             browseFiles(state.currentBrowseDir);
           }
           if (payload.name === "create_skill") refreshSkills();
+          registerConversationToolRecord(payload);
         } else if (evType === "approval_required") {
           const card = document.createElement("div");
           card.className = "approval-card";
@@ -912,12 +1151,16 @@ async function browseFiles(dirPath) {
 async function openFileInEditor(path) {
   try {
     const data = await api(`/api/files/read?path=${encodeURIComponent(path)}`);
-    state.editingFilePath = data.path;
-    $("editorFilePath").textContent = data.name;
-    $("editorFilePath").title = data.path;
-    $("editorTextarea").value = data.content;
+    const tabId = `file:${data.path}`;
+    const existing = state.openTabs.find((t) => t.id === tabId);
+    if (existing) {
+      existing.content = data.content;
+    } else {
+      state.openTabs.push({ id: tabId, type: "file", title: data.name, path: data.path, content: data.content });
+    }
     $("inspectorPanel").classList.remove("hidden");
     switchInspectorTab("editor");
+    activateTab(tabId);
   } catch (e) {
     alert("Nao foi possivel abrir o arquivo no editor: " + e.message);
   }
@@ -1025,6 +1268,46 @@ function bindEvents() {
     $("inspectorPanel").classList.toggle("hidden");
     $("btnToggleInspector").classList.toggle("active");
   };
+
+  // Design Menu Popover (Theme Dark/Light + Font sizes)
+  $("btnDesignMenu").onclick = (e) => {
+    e.stopPropagation();
+    $("designPopover").classList.toggle("hidden");
+    $("btnDesignMenu").classList.toggle("active", !$("designPopover").classList.contains("hidden"));
+  };
+  document.addEventListener("click", (e) => {
+    const pop = $("designPopover");
+    if (pop && !pop.classList.contains("hidden") && !e.target.closest(".design-menu-anchor")) {
+      pop.classList.add("hidden");
+      $("btnDesignMenu").classList.remove("active");
+    }
+  });
+  const getCurrentDesign = () => ({
+    theme: document.documentElement.getAttribute("data-theme") || "dark",
+    uiFont: Number($("rngUiFont").value) || 13.5,
+    codeFont: Number($("rngCodeFont").value) || 12.5,
+  });
+  $("btnThemeDark").onclick = () => applyDesignPrefs({ ...getCurrentDesign(), theme: "dark" });
+  $("btnThemeLight").onclick = () => applyDesignPrefs({ ...getCurrentDesign(), theme: "light" });
+  $("rngUiFont").oninput = () => applyDesignPrefs({ ...getCurrentDesign(), uiFont: Number($("rngUiFont").value) });
+  $("rngCodeFont").oninput = () => applyDesignPrefs({ ...getCurrentDesign(), codeFont: Number($("rngCodeFont").value) });
+  $("btnResetDesign").onclick = () => applyDesignPrefs({ ...DESIGN_DEFAULTS });
+
+  // Expand inspector & toggle conversation files/tasks sidebar
+  $("btnExpandInspector").onclick = () => {
+    const expanded = $("inspectorPanel").classList.toggle("expanded");
+    $("btnExpandInspector").textContent = expanded ? "Restaurar" : "Expandir";
+  };
+  $("btnToggleConvSidebar").onclick = () => {
+    $("convActivitySidebar").classList.toggle("hidden");
+  };
+  $("btnReloadFile").onclick = () => {
+    if (state.editingFilePath) openFileInEditor(state.editingFilePath);
+  };
+  $("editorTextarea").addEventListener("input", () => {
+    const tab = state.openTabs.find((t) => t.id === state.activeTabId && t.type === "file");
+    if (tab) tab.content = $("editorTextarea").value;
+  });
 
   $("hwPill").onclick = () => {
     $("inspectorPanel").classList.remove("hidden");

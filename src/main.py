@@ -25,9 +25,36 @@ def _ensure_streams() -> None:
             sys.stderr = log_file  # type: ignore[assignment]
 
 
+def _patch_silent_subprocesses() -> None:
+    """Prevent ANY child console window (CMD/PowerShell/nvidia-smi/Ollama/Playwright) from flashing on Windows."""
+    if os.name != "nt":
+        return
+    orig_popen = subprocess.Popen
+    if getattr(orig_popen, "_lg_silent_patched", False):
+        return
+
+    class _SilentPopen(orig_popen):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            flags = int(kwargs.get("creationflags", 0))
+            # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (causes console flashes on Windows)
+            flags = (flags & ~subprocess.DETACHED_PROCESS) | subprocess.CREATE_NO_WINDOW
+            kwargs["creationflags"] = flags
+            si = kwargs.get("startupinfo")
+            if si is None:
+                si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["startupinfo"] = si
+            super().__init__(*args, **kwargs)
+
+    _SilentPopen._lg_silent_patched = True  # type: ignore[attr-defined]
+    subprocess.Popen = _SilentPopen  # type: ignore[misc]
+
+
 def run_backend_server(port: int) -> None:
     """Entry point for the isolated backend API process (no pythonnet/WebView2 GIL contention)."""
     _ensure_streams()
+    _patch_silent_subprocesses()
     import threading
     import uvicorn
     from backend import debug_log, hardware
@@ -40,9 +67,9 @@ def run_backend_server(port: int) -> None:
     hardware.start_background_monitor()
     if cfg.get("auto_start_ollama", True):
         def _bg_ollama() -> None:
-            debug_log.log_event("OLLAMA", "Verificando/iniciando Ollama local...")
-            res = hardware.start_ollama_optimized()
-            debug_log.log_event("OLLAMA", f"Resultado auto-start: {res}")
+            debug_log.log_event("OLLAMA", "Encerrando processos antigos/orfaos e iniciando Ollama local limpo...")
+            res = hardware.start_ollama_optimized(force_restart=True)
+            debug_log.log_event("OLLAMA", f"Resultado reinicio limpo: {res}")
 
         threading.Thread(target=_bg_ollama, daemon=True, name="ollama-autostart").start()
 
@@ -63,13 +90,18 @@ def find_free_port(start: int = 18765) -> int:
 
 
 def _spawn_backend_process(port: int) -> subprocess.Popen:
+    _patch_silent_subprocesses()
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "--server", "--port", str(port)]
     else:
         cmd = [sys.executable, str(Path(__file__).resolve()), "--server", "--port", str(port)]
 
+    si = subprocess.STARTUPINFO() if os.name == "nt" else None
+    if si is not None:
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    return subprocess.Popen(cmd, creationflags=creationflags)
+    return subprocess.Popen(cmd, creationflags=creationflags, startupinfo=si)
 
 
 _MAIN_WINDOW = None
