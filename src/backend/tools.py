@@ -1,0 +1,1069 @@
+from __future__ import annotations
+
+import base64
+import difflib
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+from bs4 import BeautifulSoup
+
+from . import browser_engine, database, hardware, learning_db, multi_model, skills_manager
+from .config import SCREENSHOTS_DIR
+
+
+def _resolve_path(path_str: str, workspace: str) -> Path:
+    p = Path(os.path.expandvars(os.path.expanduser(path_str)))
+    if not p.is_absolute():
+        p = Path(workspace) / p
+    return p.resolve()
+
+
+def _truncate(text: str, limit: int = 16000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n\n... [truncado: {len(text) - limit} caracteres restantes]"
+
+
+# ---------------------------------------------------------------------------
+# Tool implementations
+# ---------------------------------------------------------------------------
+
+def tool_list_directory(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = _resolve_path(args.get("path", "."), workspace)
+    max_depth = int(args.get("max_depth", 2))
+    if not target.exists():
+        return {"ok": False, "error": f"Caminho não encontrado: {target}"}
+    if not target.is_dir():
+        return {"ok": False, "error": f"Não é um diretório: {target}"}
+
+    entries: list[str] = []
+    ignore = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache"}
+
+    def walk(cur: Path, depth: int) -> None:
+        if depth > max_depth or len(entries) >= 300:
+            return
+        try:
+            items = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        except PermissionError:
+            return
+        for item in items:
+            if item.name in ignore:
+                continue
+            rel = item.relative_to(target)
+            if item.is_dir():
+                entries.append(f"[DIR]  {rel}/")
+                walk(item, depth + 1)
+            else:
+                try:
+                    sz = item.stat().st_size
+                except OSError:
+                    sz = 0
+                entries.append(f"[FILE] {rel} ({sz} bytes)")
+            if len(entries) >= 300:
+                entries.append("... [limite de 300 itens atingido]")
+                return
+
+    walk(target, 1)
+    return {"ok": True, "path": str(target), "output": "\n".join(entries) or "(diretório vazio)"}
+
+
+def tool_read_file(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = _resolve_path(args["path"], workspace)
+    if not target.exists() or not target.is_file():
+        return {"ok": False, "error": f"Arquivo não encontrado: {target}"}
+
+    ext = target.suffix.lower()
+    start_line = int(args.get("start_line", 1))
+    end_line = int(args.get("end_line", 0))
+
+    try:
+        if ext == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(target))
+            pages = []
+            for idx, page in enumerate(reader.pages[:40], 1):
+                pages.append(f"--- Página {idx} ---\n{page.extract_text() or ''}")
+            return {"ok": True, "path": str(target), "output": _truncate("\n\n".join(pages))}
+
+        if ext == ".docx":
+            from docx import Document
+
+            doc = Document(str(target))
+            parts = [p.text for p in doc.paragraphs if p.text.strip()]
+            for table in doc.tables[:20]:
+                for row in table.rows:
+                    parts.append(" | ".join(cell.text.strip() for cell in row.cells))
+            return {"ok": True, "path": str(target), "output": _truncate("\n".join(parts))}
+
+        if ext in (".xlsx", ".xlsm"):
+            import openpyxl
+
+            wb = openpyxl.load_workbook(str(target), data_only=True, read_only=True)
+            out = []
+            for sheet_name in wb.sheetnames[:10]:
+                ws = wb[sheet_name]
+                out.append(f"=== Planilha: {sheet_name} ===")
+                for i, row in enumerate(ws.iter_rows(values_only=True)):
+                    if i >= 200:
+                        out.append("... [máximo 200 linhas exibidas]")
+                        break
+                    out.append("\t".join("" if v is None else str(v) for v in row))
+            return {"ok": True, "path": str(target), "output": _truncate("\n".join(out))}
+
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+            b64 = base64.b64encode(target.read_bytes()).decode("ascii")
+            return {
+                "ok": True,
+                "path": str(target),
+                "output": f"Imagem carregada ({target.name}, {target.stat().st_size} bytes). Ela foi anexada para análise visual.",
+                "attach_image_b64": b64,
+            }
+
+        text = target.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        total = len(lines)
+        if start_line > 1 or end_line > 0:
+            s = max(1, start_line) - 1
+            e = end_line if end_line > 0 else total
+            sliced = lines[s:e]
+            numbered = [f"{i}: {line}" for i, line in enumerate(sliced, start=s + 1)]
+            return {"ok": True, "path": str(target), "total_lines": total, "output": _truncate("\n".join(numbered))}
+        numbered = [f"{i}: {line}" for i, line in enumerate(lines, start=1)]
+        return {"ok": True, "path": str(target), "total_lines": total, "output": _truncate("\n".join(numbered))}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao ler {target}: {e}"}
+
+
+def tool_write_file(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = _resolve_path(args["path"], workspace)
+    content = str(args.get("content", ""))
+    append = bool(args.get("append", False))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        mode = "a" if append else "w"
+        with open(target, mode, encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        return {
+            "ok": True,
+            "path": str(target),
+            "output": f"Arquivo {'atualizado (append)' if append else 'salvo'} com sucesso: {target} ({len(content)} chars).",
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao escrever {target}: {e}"}
+
+
+def tool_edit_file(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = _resolve_path(args["path"], workspace)
+    old_text = str(args["old_text"])
+    new_text = str(args["new_text"])
+    if not target.exists():
+        return {"ok": False, "error": f"Arquivo não encontrado: {target}"}
+    try:
+        original = target.read_text(encoding="utf-8", errors="replace")
+        if old_text not in original:
+            return {"ok": False, "error": "Trecho `old_text` não encontrado exatamente no arquivo. Leia o arquivo primeiro."}
+        updated = original.replace(old_text, new_text, 1)
+        target.write_text(updated, encoding="utf-8", newline="\n")
+        diff = "".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{target.name}",
+                tofile=f"b/{target.name}",
+                n=3,
+            )
+        )
+        return {"ok": True, "path": str(target), "output": f"Arquivo editado com sucesso.\n\n```diff\n{_truncate(diff, 6000)}\n```"}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao editar {target}: {e}"}
+
+
+def tool_search_files(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    query = str(args["query"])
+    root = _resolve_path(args.get("path", "."), workspace)
+    is_regex = bool(args.get("regex", False))
+    if not root.exists():
+        return {"ok": False, "error": f"Caminho não encontrado: {root}"}
+    pattern = re.compile(query if is_regex else re.escape(query), re.IGNORECASE)
+    ignore = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+    matches: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignore]
+        for fname in filenames:
+            fp = Path(dirpath) / fname
+            try:
+                if fp.stat().st_size > 2_000_000:
+                    continue
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            for idx, line in enumerate(text.splitlines(), 1):
+                if pattern.search(line):
+                    rel = fp.relative_to(root)
+                    matches.append(f"{rel}:{idx}: {line.strip()[:200]}")
+                    if len(matches) >= 120:
+                        matches.append("... [limite de 120 ocorrências]")
+                        return {"ok": True, "output": "\n".join(matches)}
+    return {"ok": True, "output": "\n".join(matches) or "Nenhuma ocorrência encontrada."}
+
+
+def tool_find_files(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    pattern = str(args.get("pattern", "*"))
+    root = _resolve_path(args.get("path", "."), workspace)
+    if not root.exists():
+        return {"ok": False, "error": f"Caminho não encontrado: {root}"}
+    ignore = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignore]
+        for fname in filenames:
+            if fnmatch.fnmatch(fname.lower(), pattern.lower()):
+                found.append(str(Path(dirpath) / fname))
+                if len(found) >= 200:
+                    found.append("... [limite de 200 arquivos]")
+                    return {"ok": True, "output": "\n".join(found)}
+    return {"ok": True, "output": "\n".join(found) or "Nenhum arquivo encontrado."}
+
+
+def tool_move_or_copy(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    src = _resolve_path(args["source"], workspace)
+    dst = _resolve_path(args["destination"], workspace)
+    op = str(args.get("operation", "move")).lower()
+    if not src.exists():
+        return {"ok": False, "error": f"Origem não encontrada: {src}"}
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if op == "copy":
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+            return {"ok": True, "output": f"Copiado: {src} -> {dst}"}
+        else:
+            shutil.move(str(src), str(dst))
+            return {"ok": True, "output": f"Movido: {src} -> {dst}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro em {op}: {e}"}
+
+
+def tool_delete_path(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = _resolve_path(args["path"], workspace)
+    if not target.exists():
+        return {"ok": False, "error": f"Caminho não encontrado: {target}"}
+    # Safety guard against wiping drive roots
+    if len(target.parts) <= 2:
+        return {"ok": False, "error": f"Recusado por segurança: não é permitido deletar raiz ({target})."}
+    try:
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return {"ok": True, "output": f"Removido com sucesso: {target}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao remover {target}: {e}"}
+
+
+def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    cmd = str(args["command"])
+    cwd = _resolve_path(args.get("cwd", "."), workspace)
+    timeout = min(int(args.get("timeout", 60)), 300)
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            cwd=str(cwd) if cwd.exists() else workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        out = ""
+        if proc.stdout:
+            out += proc.stdout
+        if proc.stderr:
+            out += ("\n[STDERR]\n" if out else "[STDERR]\n") + proc.stderr
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "output": _truncate(out.strip() or f"(comando finalizado com código {proc.returncode})"),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"Comando excedeu o tempo limite de {timeout}s."}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao executar comando: {e}"}
+
+
+def tool_get_system_info(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    snap = hardware.get_hardware_snapshot()
+    top_procs = []
+    for p in sorted(psutil.process_iter(["pid", "name", "memory_percent"]), key=lambda x: x.info.get("memory_percent") or 0, reverse=True)[:10]:
+        top_procs.append(
+            {
+                "pid": p.info["pid"],
+                "name": p.info["name"],
+                "ram_pct": round(p.info.get("memory_percent") or 0.0, 2),
+            }
+        )
+    snap["top_processes_by_ram"] = top_procs
+    snap["ollama_running"] = hardware.is_ollama_running()
+    snap["ollama_running_models"] = hardware.list_running_models()
+    return {"ok": True, "output": json.dumps(snap, indent=2, ensure_ascii=False)}
+
+
+def tool_list_processes(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    filt = str(args.get("filter", "")).lower()
+    procs = []
+    for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+        try:
+            name = p.info.get("name") or ""
+            if filt and filt not in name.lower():
+                continue
+            mem_mb = round((p.info["memory_info"].rss / (1024**2)), 1) if p.info.get("memory_info") else 0.0
+            procs.append((mem_mb, p.info["pid"], name))
+        except Exception:
+            continue
+    procs.sort(reverse=True)
+    lines = [f"PID {pid:<7} | {mem:>7.1f} MB | {name}" for mem, pid, name in procs[:40]]
+    return {"ok": True, "output": "\n".join(lines) or "Nenhum processo encontrado."}
+
+
+def tool_kill_process(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    pid = args.get("pid")
+    name = args.get("name")
+    killed = []
+    try:
+        if pid is not None:
+            p = psutil.Process(int(pid))
+            pname = p.name()
+            p.terminate()
+            killed.append(f"{pname} (PID {pid})")
+        elif name:
+            for p in psutil.process_iter(["pid", "name"]):
+                if (p.info.get("name") or "").lower() == str(name).lower():
+                    p.terminate()
+                    killed.append(f"{p.info['name']} (PID {p.info['pid']})")
+        else:
+            return {"ok": False, "error": "Informe `pid` ou `name`."}
+        return {"ok": True, "output": f"Encerrado(s): {', '.join(killed)}" if killed else "Nenhum processo correspondente."}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao encerrar processo: {e}"}
+
+
+def tool_open_app_or_url(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    target = str(args["target"])
+    try:
+        if target.startswith(("http://", "https://")):
+            webbrowser.open(target)
+            return {"ok": True, "output": f"URL aberta no navegador padrão: {target}"}
+        os.startfile(target)  # type: ignore[attr-defined]
+        return {"ok": True, "output": f"Aberto com sucesso: {target}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao abrir '{target}': {e}"}
+
+
+def tool_clipboard_get(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    try:
+        import pyperclip
+
+        return {"ok": True, "output": _truncate(pyperclip.paste() or "(área de transferência vazia)")}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao ler clipboard: {e}"}
+
+
+def tool_clipboard_set(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    try:
+        import pyperclip
+
+        text = str(args.get("text", ""))
+        pyperclip.copy(text)
+        return {"ok": True, "output": f"Copiado para a área de transferência ({len(text)} chars)."}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao escrever no clipboard: {e}"}
+
+
+def tool_take_screenshot(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    try:
+        import mss
+        from PIL import Image
+
+        fname = f"screenshot_{int(time.time())}.png"
+        out_path = SCREENSHOTS_DIR / fname
+        with mss.mss() as sct:
+            mon_idx = int(args.get("monitor", 1))
+            mon = sct.monitors[min(mon_idx, len(sct.monitors) - 1)]
+            raw = sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            # Resize slightly if huge so local vision models process fast
+            img.thumbnail((1600, 1600))
+            img.save(out_path, format="PNG")
+        b64 = base64.b64encode(out_path.read_bytes()).decode("ascii")
+        return {
+            "ok": True,
+            "path": str(out_path),
+            "output": f"Screenshot salvo em {out_path} ({img.width}x{img.height}). Imagem anexada para visão.",
+            "attach_image_b64": b64,
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"Erro ao capturar tela: {e}"}
+
+
+def tool_gui_action(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    try:
+        import pyautogui
+
+        pyautogui.FAILSAFE = True
+        action = str(args["action"]).lower()
+        if action == "click":
+            x, y = int(args["x"]), int(args["y"])
+            clicks = int(args.get("clicks", 1))
+            button = str(args.get("button", "left"))
+            pyautogui.click(x=x, y=y, clicks=clicks, button=button)
+            return {"ok": True, "output": f"Clique ({button}, x{clicks}) em ({x}, {y})."}
+        if action == "move":
+            x, y = int(args["x"]), int(args["y"])
+            pyautogui.moveTo(x, y, duration=0.2)
+            return {"ok": True, "output": f"Mouse movido para ({x}, {y})."}
+        if action == "type":
+            text = str(args.get("text", ""))
+            pyautogui.write(text, interval=0.02)
+            return {"ok": True, "output": f"Texto digitado ({len(text)} chars)."}
+        if action == "hotkey":
+            keys = args.get("keys", [])
+            if isinstance(keys, str):
+                keys = [k.strip() for k in keys.split("+")]
+            pyautogui.hotkey(*keys)
+            return {"ok": True, "output": f"Atalho pressionado: {'+'.join(keys)}"}
+        if action == "press":
+            key = str(args.get("key", "enter"))
+            pyautogui.press(key)
+            return {"ok": True, "output": f"Tecla pressionada: {key}"}
+        if action == "scroll":
+            amount = int(args.get("amount", -300))
+            pyautogui.scroll(amount)
+            return {"ok": True, "output": f"Scroll executado: {amount}"}
+        if action == "screen_size":
+            w, h = pyautogui.size()
+            x, y = pyautogui.position()
+            return {"ok": True, "output": f"Tela: {w}x{h} | Posição atual do mouse: ({x}, {y})"}
+        return {"ok": False, "error": f"Ação GUI desconhecida: {action}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro na automação GUI: {e}"}
+
+
+def _search_ddg_html(query: str, max_results: int) -> list[dict[str, str]]:
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    }
+    resp = httpx.post("https://html.duckduckgo.com/html/", data={"q": query}, headers=headers, follow_redirects=True, timeout=12.0)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    out: list[dict[str, str]] = []
+    for block in soup.select(".result"):
+        a = block.select_one(".result__a")
+        if not a:
+            continue
+        title = a.get_text(" ", strip=True)
+        href = a.get("href", "")
+        if "uddg=" in href:
+            qs = parse_qs(urlparse(href).query)
+            if qs.get("uddg"):
+                href = unquote(qs["uddg"][0])
+        if href.startswith("//"):
+            href = "https:" + href
+        snip_el = block.select_one(".result__snippet")
+        body = snip_el.get_text(" ", strip=True) if snip_el else ""
+        if title and href.startswith("http"):
+            out.append({"title": title, "href": href, "body": body})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _decode_bing_url(href: str) -> str:
+    if "bing.com/ck/a" not in href:
+        return href
+    try:
+        from urllib.parse import parse_qs, urlparse
+
+        u_vals = parse_qs(urlparse(href).query).get("u")
+        if u_vals and u_vals[0].startswith("a1"):
+            raw = u_vals[0][2:]
+            pad = "=" * ((4 - len(raw) % 4) % 4)
+            decoded = base64.urlsafe_b64decode(raw + pad).decode("utf-8", errors="ignore")
+            if decoded.startswith("http"):
+                return decoded
+    except Exception:
+        pass
+    return href
+
+
+def _search_bing_html(query: str, max_results: int) -> list[dict[str, str]]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
+    }
+    resp = httpx.get(
+        "https://www.bing.com/search",
+        params={"q": query, "setlang": "pt-BR"},
+        headers=headers,
+        follow_redirects=True,
+        timeout=12.0,
+    )
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+    out: list[dict[str, str]] = []
+    for li in soup.select("li.b_algo"):
+        a = li.select_one("h2 a")
+        if not a:
+            continue
+        title = a.get_text(" ", strip=True)
+        href = _decode_bing_url(a.get("href", ""))
+        p = li.select_one(".b_caption p") or li.select_one("p")
+        body = p.get_text(" ", strip=True) if p else ""
+        if title and href.startswith("http"):
+            out.append({"title": title, "href": href, "body": body})
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _search_ddgs_bing(query: str, max_results: int) -> list[dict[str, str]]:
+    from ddgs import DDGS
+
+    rows = list(DDGS().text(query, max_results=max_results, backend="bing"))
+    return [
+        {"title": r.get("title", ""), "href": r.get("href", ""), "body": r.get("body", "")}
+        for r in rows
+        if r.get("href")
+    ]
+
+
+def _search_google_news_rss(query: str, max_results: int) -> list[dict[str, str]]:
+    resp = httpx.get(
+        "https://news.google.com/rss/search",
+        params={"q": query, "hl": "pt-BR", "gl": "BR", "ceid": "BR:pt-419"},
+        follow_redirects=True,
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "xml")
+    out: list[dict[str, str]] = []
+    for item in soup.find_all("item")[:max_results]:
+        title = item.title.get_text(strip=True) if item.title else ""
+        href = item.link.get_text(strip=True) if item.link else ""
+        pub = item.pubDate.get_text(strip=True) if item.pubDate else ""
+        if title and href:
+            out.append({"title": title, "href": href, "body": f"Publicado em: {pub}" if pub else ""})
+    return out
+
+
+def tool_web_search(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    query = str(args["query"]).strip()
+    max_results = min(int(args.get("max_results", 8)), 15)
+    if not query:
+        return {"ok": False, "error": "Consulta de pesquisa vazia."}
+
+    results: list[dict[str, str]] = []
+    errors: list[str] = []
+    used_sources: list[str] = []
+
+    for name, fn in (
+        ("DuckDuckGo", _search_ddg_html),
+        ("Bing", _search_bing_html),
+        ("DDGS-Bing", _search_ddgs_bing),
+        ("GoogleNews", _search_google_news_rss),
+    ):
+        if len(results) >= max_results:
+            break
+        try:
+            batch = fn(query, max_results)
+            if batch:
+                used_sources.append(name)
+                seen = {r["href"] for r in results}
+                for item in batch:
+                    if item["href"] not in seen:
+                        results.append(item)
+                        seen.add(item["href"])
+                    if len(results) >= max_results:
+                        break
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+
+    if not results:
+        return {"ok": False, "error": "Nenhum motor de busca retornou resultados. Detalhes: " + "; ".join(errors)}
+
+    lines = [f"Fontes consultadas: {', '.join(used_sources)}\n"]
+    for idx, r in enumerate(results, 1):
+        lines.append(f"{idx}. **{r['title']}**\n   URL: {r['href']}\n   Resumo: {r['body']}")
+    return {"ok": True, "output": "\n\n".join(lines)}
+
+
+def tool_browser_open(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    url = str(args["url"]).strip()
+    wait_ms = int(args.get("wait_ms", 2000))
+    mode = str(args.get("mode", "smart"))
+    actions = args.get("actions") or []
+    try:
+        return browser_engine.browse_url(url=url, wait_ms=wait_ms, mode=mode, actions=actions)
+    except Exception as e:
+        return {"ok": False, "error": f"Erro no navegador integrado ao abrir {url}: {e}"}
+
+
+def tool_browser_search_and_read(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    query = str(args["query"]).strip()
+    max_pages = min(int(args.get("max_pages", 2)), 3)
+    search_res = tool_web_search({"query": query, "max_results": 6}, workspace)
+    if not search_res.get("ok"):
+        return search_res
+
+    urls = re.findall(r"URL:\s*(https?://\S+)", search_res.get("output", ""))
+    opened_sections: list[str] = []
+    for u in urls[:max_pages]:
+        try:
+            page_res = browser_engine.browse_url(url=u, wait_ms=1800, mode="smart")
+            if page_res.get("ok"):
+                opened_sections.append(_truncate(page_res["output"], 7500))
+        except Exception as e:
+            opened_sections.append(f"Falha ao abrir {u}: {e}")
+
+    combined = "=== RESULTADOS DA BUSCA ===\n" + search_res["output"]
+    if opened_sections:
+        combined += "\n\n=== CONTEUDO RENDERIZADO PELO NAVEGADOR INTEGRADO ===\n\n" + "\n\n---\n\n".join(opened_sections)
+    return {"ok": True, "output": _truncate(combined, 18000)}
+
+
+def tool_fetch_webpage(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    url = str(args["url"])
+    render_js = bool(args.get("render_js", False))
+    if render_js:
+        return tool_browser_open({"url": url}, workspace)
+    try:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) LocalGravity/1.0"}
+        r = httpx.get(url, headers=headers, follow_redirects=True, timeout=15.0)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg", "footer", "nav"]):
+            tag.decompose()
+        title = soup.title.string.strip() if soup.title and soup.title.string else url
+        text = "\n".join(line.strip() for line in soup.get_text("\n").splitlines() if line.strip())
+        # Auto-fallback to headless browser when static HTML looks like an empty JS/SPA page
+        if len(text) < 500:
+            try:
+                return browser_engine.browse_url(url=url, wait_ms=2000, mode="smart")
+            except Exception:
+                pass
+        return {"ok": True, "output": f"# {title}\nURL: {url}\n\n{_truncate(text, 12000)}"}
+    except Exception:
+        # Fallback to headless browser on HTTP block/403
+        try:
+            return browser_engine.browse_url(url=url, wait_ms=2000, mode="smart")
+        except Exception as e:
+            return {"ok": False, "error": f"Erro ao acessar {url}: {e}"}
+
+
+def tool_download_file(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    url = str(args["url"])
+    dst = _resolve_path(args["destination"], workspace)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as r:
+            r.raise_for_status()
+            total = 0
+            with open(dst, "wb") as f:
+                for chunk in r.iter_bytes():
+                    f.write(chunk)
+                    total += len(chunk)
+        return {"ok": True, "output": f"Download concluído: {dst} ({total} bytes)."}
+    except Exception as e:
+        return {"ok": False, "error": f"Erro no download: {e}"}
+
+
+def tool_list_skills(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    sks = skills_manager.list_skills()
+    lines = [f"- {s['id']} ({'ativa' if s['enabled'] else 'inativa'}): {s['description']}" for s in sks]
+    return {"ok": True, "output": "\n".join(lines) or "Nenhuma skill instalada."}
+
+
+def tool_read_skill(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    sid = str(args["skill_id"])
+    content = skills_manager.read_skill(sid)
+    if content is None:
+        return {"ok": False, "error": f"Skill '{sid}' não encontrada."}
+    return {"ok": True, "output": content}
+
+
+def tool_create_skill(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    res = skills_manager.create_skill(
+        skill_id=str(args["skill_id"]),
+        name=str(args["name"]),
+        description=str(args["description"]),
+        instructions=str(args["instructions"]),
+    )
+    return {"ok": True, "output": f"Skill criada com sucesso: {res['id']} em {res['path']}"}
+
+
+def tool_save_memory(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    res = database.save_memory(str(args["key"]), str(args["value"]), str(args.get("tags", "")))
+    return {"ok": True, "output": f"Memória salva: [{res['key']}] = {res['value']}"}
+
+
+def tool_search_memory(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    rows = database.search_memory(str(args.get("query", "")))
+    if not rows:
+        return {"ok": True, "output": "Nenhuma memoria encontrada."}
+    lines = [f"- **{r['key']}**: {r['value']} (tags: {r['tags']})" for r in rows]
+    return {"ok": True, "output": "\n".join(lines)}
+
+
+def tool_query_learning(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    rows = learning_db.query_learning(str(args.get("query", "")), limit=int(args.get("limit", 10)))
+    if not rows:
+        return {"ok": True, "output": "Nenhum registro de feedback/aprendizado encontrado no learning.db."}
+    lines = []
+    for r in rows:
+        tag = "CURTIDO" if r["rating"] > 0 else "NAO CURTIDO"
+        note = f" | Nota: {r['note']}" if r.get("note") else ""
+        lines.append(f"- [{tag}] Pedido: {r['user_prompt'][:120]}{note}")
+    return {"ok": True, "output": "\n".join(lines)}
+
+
+def tool_record_lesson(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    res = learning_db.save_lesson(str(args["topic"]), str(args["guidance"]))
+    return {"ok": True, "output": f"Licao registrada em learning.db: [{res['topic']}] {res['guidance']}"}
+
+
+def tool_delegate_to_specialist(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    role = str(args.get("role", "coder")).lower()
+    task = str(args.get("task", "")).strip()
+    image_path = args.get("image_path")
+    if role not in ("coder", "vision", "research"):
+        return {"ok": False, "error": f"Especialista invalido: '{role}'. Use 'coder', 'vision' ou 'research'."}
+    if not task:
+        return {"ok": False, "error": "Informe a tarefa em `task`."}
+    return multi_model.run_specialist_subagent(role=role, task=task, workspace=workspace, image_path=image_path)
+
+
+# ---------------------------------------------------------------------------
+# Tool registry & Ollama JSON Schemas
+# ---------------------------------------------------------------------------
+
+TOOL_HANDLERS = {
+    "list_directory": tool_list_directory,
+    "read_file": tool_read_file,
+    "write_file": tool_write_file,
+    "edit_file": tool_edit_file,
+    "search_files": tool_search_files,
+    "find_files": tool_find_files,
+    "move_or_copy": tool_move_or_copy,
+    "delete_path": tool_delete_path,
+    "run_command": tool_run_command,
+    "get_system_info": tool_get_system_info,
+    "list_processes": tool_list_processes,
+    "kill_process": tool_kill_process,
+    "open_app_or_url": tool_open_app_or_url,
+    "clipboard_get": tool_clipboard_get,
+    "clipboard_set": tool_clipboard_set,
+    "take_screenshot": tool_take_screenshot,
+    "gui_action": tool_gui_action,
+    "web_search": tool_web_search,
+    "browser_open": tool_browser_open,
+    "browser_search_and_read": tool_browser_search_and_read,
+    "fetch_webpage": tool_fetch_webpage,
+    "download_file": tool_download_file,
+    "list_skills": tool_list_skills,
+    "read_skill": tool_read_skill,
+    "create_skill": tool_create_skill,
+    "save_memory": tool_save_memory,
+    "search_memory": tool_search_memory,
+    "query_learning": tool_query_learning,
+    "record_lesson": tool_record_lesson,
+    "delegate_to_specialist": tool_delegate_to_specialist,
+}
+
+CRITICAL_TOOLS = {"run_command", "delete_path", "kill_process", "gui_action"}
+
+
+def _schema(name: str, desc: str, props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": required or [],
+            },
+        },
+    }
+
+
+OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    _schema(
+        "list_directory",
+        "Lista arquivos e subpastas de um diretório.",
+        {
+            "path": {"type": "string", "description": "Caminho relativo ao workspace ou absoluto. Padrão '.'"},
+            "max_depth": {"type": "integer", "description": "Profundidade máxima (padrão 2)."},
+        },
+    ),
+    _schema(
+        "read_file",
+        "Lê conteúdo de arquivos de texto/código, PDF, DOCX, XLSX ou imagens.",
+        {
+            "path": {"type": "string", "description": "Caminho do arquivo."},
+            "start_line": {"type": "integer", "description": "Linha inicial opcional (1-based)."},
+            "end_line": {"type": "integer", "description": "Linha final opcional."},
+        },
+        ["path"],
+    ),
+    _schema(
+        "write_file",
+        "Cria ou sobrescreve (ou anexa) um arquivo de texto/código.",
+        {
+            "path": {"type": "string", "description": "Caminho do arquivo."},
+            "content": {"type": "string", "description": "Conteúdo completo a gravar."},
+            "append": {"type": "boolean", "description": "Se true, adiciona ao final do arquivo."},
+        },
+        ["path", "content"],
+    ),
+    _schema(
+        "edit_file",
+        "Substitui um trecho exato em um arquivo existente e retorna o diff.",
+        {
+            "path": {"type": "string", "description": "Caminho do arquivo."},
+            "old_text": {"type": "string", "description": "Trecho exato atual a substituir."},
+            "new_text": {"type": "string", "description": "Novo conteúdo substituto."},
+        },
+        ["path", "old_text", "new_text"],
+    ),
+    _schema(
+        "search_files",
+        "Busca texto ou regex dentro dos arquivos de uma pasta.",
+        {
+            "query": {"type": "string", "description": "Texto ou expressão regular."},
+            "path": {"type": "string", "description": "Pasta raiz da busca (padrão '.')."},
+            "regex": {"type": "boolean", "description": "Se true, interpreta query como regex."},
+        },
+        ["query"],
+    ),
+    _schema(
+        "find_files",
+        "Encontra arquivos pelo nome usando padrão glob (ex: '*.py', '*relatorio*').",
+        {
+            "pattern": {"type": "string", "description": "Padrão glob."},
+            "path": {"type": "string", "description": "Pasta raiz (padrão '.')."},
+        },
+        ["pattern"],
+    ),
+    _schema(
+        "move_or_copy",
+        "Move, renomeia ou copia um arquivo ou pasta.",
+        {
+            "source": {"type": "string", "description": "Caminho de origem."},
+            "destination": {"type": "string", "description": "Caminho de destino."},
+            "operation": {"type": "string", "enum": ["move", "copy"], "description": "move ou copy."},
+        },
+        ["source", "destination"],
+    ),
+    _schema(
+        "delete_path",
+        "Deleta um arquivo ou pasta.",
+        {"path": {"type": "string", "description": "Caminho a deletar."}},
+        ["path"],
+    ),
+    _schema(
+        "run_command",
+        "Executa um comando no PowerShell do Windows e retorna stdout/stderr e exit code.",
+        {
+            "command": {"type": "string", "description": "Comando PowerShell a executar."},
+            "cwd": {"type": "string", "description": "Diretório de trabalho (opcional)."},
+            "timeout": {"type": "integer", "description": "Timeout em segundos (padrão 60)."},
+        },
+        ["command"],
+    ),
+    _schema(
+        "get_system_info",
+        "Retorna informações em tempo real de CPU, RAM, discos, GPUs NVIDIA, processos e Ollama.",
+        {},
+    ),
+    _schema(
+        "list_processes",
+        "Lista processos rodando no Windows ordenados por uso de RAM.",
+        {"filter": {"type": "string", "description": "Filtro opcional por nome do processo."}},
+    ),
+    _schema(
+        "kill_process",
+        "Encerra um processo no Windows por PID ou nome.",
+        {
+            "pid": {"type": "integer", "description": "PID do processo."},
+            "name": {"type": "string", "description": "Nome do executável (ex: notepad.exe)."},
+        },
+    ),
+    _schema(
+        "open_app_or_url",
+        "Abre um programa, arquivo ou URL no Windows.",
+        {"target": {"type": "string", "description": "URL, caminho de arquivo ou nome de programa."}},
+        ["target"],
+    ),
+    _schema("clipboard_get", "Lê o texto atual da área de transferência do Windows.", {}),
+    _schema(
+        "clipboard_set",
+        "Copia um texto para a área de transferência do Windows.",
+        {"text": {"type": "string", "description": "Texto a copiar."}},
+        ["text"],
+    ),
+    _schema(
+        "take_screenshot",
+        "Captura um screenshot da tela do Windows para inspeção visual.",
+        {"monitor": {"type": "integer", "description": "Índice do monitor (1 = principal)."}},
+    ),
+    _schema(
+        "gui_action",
+        "Controla mouse e teclado no Windows (click, move, type, hotkey, press, scroll, screen_size).",
+        {
+            "action": {"type": "string", "enum": ["click", "move", "type", "hotkey", "press", "scroll", "screen_size"]},
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "clicks": {"type": "integer"},
+            "button": {"type": "string"},
+            "text": {"type": "string"},
+            "keys": {"type": "array", "items": {"type": "string"}},
+            "key": {"type": "string"},
+            "amount": {"type": "integer"},
+        },
+        ["action"],
+    ),
+    _schema(
+        "web_search",
+        "Pesquisa na internet em tempo real e retorna titulos, URLs e resumos.",
+        {
+            "query": {"type": "string", "description": "Consulta de pesquisa."},
+            "max_results": {"type": "integer", "description": "Quantidade de resultados (padrao 8)."},
+        },
+        ["query"],
+    ),
+    _schema(
+        "browser_open",
+        "Abre uma URL no navegador integrado invisivel (headless Edge), executa todo o JavaScript da pagina, extrai tabelas em Markdown, texto renderizado ou HTML sem usar a tela do usuario.",
+        {
+            "url": {"type": "string", "description": "URL completa (http/https)."},
+            "wait_ms": {"type": "integer", "description": "Tempo extra em ms apos carregar para JS dinamico (padrao 2000)."},
+            "mode": {"type": "string", "enum": ["smart", "links", "html"], "description": "smart (tabelas+texto), links (inclui links), html (DOM limpo)."},
+            "actions": {
+                "type": "array",
+                "description": "Acoes opcionais na pagina: [{type: 'click'|'fill'|'press'|'scroll'|'wait', selector, value, key, pixels, ms}].",
+                "items": {"type": "object"},
+            },
+        },
+        ["url"],
+    ),
+    _schema(
+        "browser_search_and_read",
+        "Pesquisa na internet e ja abre automaticamente as melhores paginas no navegador integrado headless (com JavaScript) para ler dados reais, tabelas e noticias atualizadas.",
+        {
+            "query": {"type": "string", "description": "Consulta de pesquisa."},
+            "max_pages": {"type": "integer", "description": "Quantas paginas abrir no navegador integrado (1 a 3, padrao 2)."},
+        },
+        ["query"],
+    ),
+    _schema(
+        "fetch_webpage",
+        "Baixa e extrai o texto principal limpo de uma pagina web (com fallback automatico para navegador headless se for pagina JS).",
+        {
+            "url": {"type": "string", "description": "URL completa (http/https)."},
+            "render_js": {"type": "boolean", "description": "Se true, usa direto o navegador integrado headless."},
+        },
+        ["url"],
+    ),
+    _schema(
+        "download_file",
+        "Baixa um arquivo da internet para o disco local.",
+        {
+            "url": {"type": "string", "description": "URL do arquivo."},
+            "destination": {"type": "string", "description": "Caminho local de destino."},
+        },
+        ["url", "destination"],
+    ),
+    _schema("list_skills", "Lista todas as skills disponíveis na pasta skills/.", {}),
+    _schema(
+        "read_skill",
+        "Lê as instruções completas (SKILL.md) de uma skill específica.",
+        {"skill_id": {"type": "string", "description": "ID da skill."}},
+        ["skill_id"],
+    ),
+    _schema(
+        "create_skill",
+        "Cria uma nova skill reutilizável na pasta skills/.",
+        {
+            "skill_id": {"type": "string"},
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "instructions": {"type": "string"},
+        },
+        ["skill_id", "name", "description", "instructions"],
+    ),
+    _schema(
+        "save_memory",
+        "Salva uma preferência, fato ou informação importante na memória persistente local.",
+        {
+            "key": {"type": "string"},
+            "value": {"type": "string"},
+            "tags": {"type": "string"},
+        },
+        ["key", "value"],
+    ),
+    _schema(
+        "search_memory",
+        "Busca informacoes salvas na memoria persistente local.",
+        {"query": {"type": "string"}},
+    ),
+    _schema(
+        "query_learning",
+        "Consulta avaliacoes (curtidas e nao curtidas) e preferencias do usuario salvas no banco SQLite learning.db.",
+        {"query": {"type": "string"}, "limit": {"type": "integer"}},
+    ),
+    _schema(
+        "record_lesson",
+        "Registra uma licao ou ajuste de comportamento aprendido no banco SQLite learning.db para melhorar respostas futuras.",
+        {
+            "topic": {"type": "string", "description": "Tema curto (ex: edicao-arquivos, pesquisa, estilo)."},
+            "guidance": {"type": "string", "description": "Regra ou preferencia aprendida."},
+        },
+        ["topic", "guidance"],
+    ),
+    _schema(
+        "delegate_to_specialist",
+        "Delega uma subtarefa para outro modelo local especialista (coder para programar/editar arquivos, vision para analisar imagens/screenshots, research para pesquisar na web).",
+        {
+            "role": {"type": "string", "enum": ["coder", "vision", "research"], "description": "Especialista alvo."},
+            "task": {"type": "string", "description": "Instrucao clara e completa do que o especialista deve fazer."},
+            "image_path": {"type": "string", "description": "Opcional (apenas para role='vision'): caminho da imagem no disco."},
+        },
+        ["role", "task"],
+    ),
+]
+
+
+def execute_tool(name: str, args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    fn = TOOL_HANDLERS.get(name)
+    if not fn:
+        return {"ok": False, "error": f"Ferramenta desconhecida: {name}"}
+    try:
+        return fn(args or {}, workspace)
+    except Exception as e:
+        return {"ok": False, "error": f"Falha inesperada em {name}: {e}"}

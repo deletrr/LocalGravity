@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import datetime
+import os
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+
+from .config import load_config
+
+# In-memory ring buffer of live Ollama & multi-model activity logs
+_OLLAMA_LOG_LOCK = threading.Lock()
+_OLLAMA_ACTIVITY: deque[str] = deque(maxlen=300)
+
+
+def log_ollama_activity(message: str) -> None:
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    with _OLLAMA_LOG_LOCK:
+        _OLLAMA_ACTIVITY.append(f"[{ts}] {message}")
+
+
+def get_ollama_logs(tail: int = 120) -> dict[str, Any]:
+    """Return live Ollama server.log tail + LocalGravity live model activity + active VRAM models."""
+    server_lines: list[str] = []
+    log_path = Path(os.path.expandvars(r"%LOCALAPPDATA%\Ollama\server.log"))
+    if log_path.exists():
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 24576))
+                chunk = f.read().decode("utf-8", errors="replace")
+            server_lines = chunk.splitlines()[-tail:]
+        except Exception:
+            pass
+
+    with _OLLAMA_LOG_LOCK:
+        activity = list(_OLLAMA_ACTIVITY)[-tail:]
+
+    snap = get_hardware_snapshot()
+    running = snap.get("running_models", [])
+    return {
+        "ollama_running": snap.get("ollama_running", False),
+        "running_models": running,
+        "activity_lines": activity,
+        "server_log_lines": server_lines,
+        "server_log_path": str(log_path) if log_path.exists() else "",
+    }
+
+
+def clear_ollama_activity() -> None:
+    with _OLLAMA_LOG_LOCK:
+        _OLLAMA_ACTIVITY.clear()
+
+
+def stop_local_ollama() -> dict[str, Any]:
+    """Terminate all running local Ollama processes (ollama.exe, ollama app.exe, runners)."""
+    targets = {"ollama.exe", "ollama app.exe", "ollama_llama_server.exe"}
+    stopped: list[str] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            pname = (proc.info.get("name") or "").lower()
+            if pname in targets:
+                proc.terminate()
+                stopped.append(f"{proc.info['name']} (PID {proc.info['pid']})")
+        except Exception:
+            continue
+
+    if stopped:
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            still = False
+            for proc in psutil.process_iter(["name"]):
+                try:
+                    if (proc.info.get("name") or "").lower() in targets:
+                        still = True
+                        break
+                except Exception:
+                    continue
+            if not still:
+                break
+            time.sleep(0.15)
+        for proc in psutil.process_iter(["name"]):
+            try:
+                if (proc.info.get("name") or "").lower() in targets:
+                    proc.kill()
+            except Exception:
+                continue
+        time.sleep(0.3)
+
+    get_hardware_snapshot(force=True)
+    if stopped:
+        msg = f"Processos do Ollama encerrados: {', '.join(stopped)}"
+        log_ollama_activity(msg)
+        return {"ok": True, "stopped": stopped, "message": msg}
+    msg = "Nenhum processo do Ollama estava em execucao."
+    log_ollama_activity(msg)
+    return {"ok": True, "stopped": [], "message": msg}
+
+# Cached hardware snapshot updated by a single background daemon thread
+_HW_LOCK = threading.Lock()
+_HW_CACHE: dict[str, Any] | None = None
+_MONITOR_STARTED = False
+
+
+def _hidden_startupinfo() -> Any:
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        return si
+    return None
+
+
+def _is_local_ollama_url(url: str) -> bool:
+    low = url.lower()
+    return any(h in low for h in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]"))
+
+
+def _http_get(url: str, timeout: float = 1.5) -> httpx.Response:
+    # Thread-safe client with short connect timeout so unreachable hosts never freeze the app
+    local = _is_local_ollama_url(url)
+    t = httpx.Timeout(timeout, connect=0.6 if local else 1.5)
+    with httpx.Client(trust_env=not local, timeout=t) as client:
+        return client.get(url)
+
+
+def get_gpu_stats() -> list[dict[str, Any]]:
+    """Query NVIDIA GPUs via nvidia-smi."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return []
+    try:
+        out = subprocess.check_output(
+            [
+                nvidia_smi,
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+            startupinfo=_hidden_startupinfo(),
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ).decode("utf-8", errors="replace")
+        gpus = []
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 6:
+                gpus.append(
+                    {
+                        "index": int(parts[0]),
+                        "name": parts[1],
+                        "utilization_pct": float(parts[2]) if parts[2].replace(".", "", 1).isdigit() else 0.0,
+                        "vram_used_mb": float(parts[3]) if parts[3].replace(".", "", 1).isdigit() else 0.0,
+                        "vram_total_mb": float(parts[4]) if parts[4].replace(".", "", 1).isdigit() else 0.0,
+                        "temp_c": float(parts[5]) if parts[5].replace(".", "", 1).isdigit() else 0.0,
+                    }
+                )
+        return gpus
+    except Exception:
+        return []
+
+
+def _collect_hardware_now() -> dict[str, Any]:
+    mem = psutil.virtual_memory()
+    gpus = get_gpu_stats()
+    total_vram_gb = round(sum(g["vram_total_mb"] for g in gpus) / 1024.0, 2) if gpus else 0.0
+    used_vram_gb = round(sum(g["vram_used_mb"] for g in gpus) / 1024.0, 2) if gpus else 0.0
+    disk = psutil.disk_usage(os.path.splitdrive(os.getcwd())[0] + "\\" if os.name == "nt" else "/")
+    running = is_ollama_running()
+    return {
+        "cpu_percent": psutil.cpu_percent(interval=None),
+        "cpu_cores_physical": psutil.cpu_count(logical=False) or 1,
+        "cpu_cores_logical": psutil.cpu_count(logical=True) or 1,
+        "ram_used_gb": round(mem.used / (1024**3), 2),
+        "ram_total_gb": round(mem.total / (1024**3), 2),
+        "ram_percent": mem.percent,
+        "disk_free_gb": round(disk.free / (1024**3), 2),
+        "disk_total_gb": round(disk.total / (1024**3), 2),
+        "gpus": gpus,
+        "total_vram_gb": total_vram_gb,
+        "used_vram_gb": used_vram_gb,
+        "ollama_running": running,
+        "running_models": list_running_models() if running else [],
+    }
+
+
+def _monitor_loop() -> None:
+    global _HW_CACHE
+    psutil.cpu_percent(interval=None)  # prime counter
+    time.sleep(1.0)  # let UI finish opening before first nvidia-smi call
+    while True:
+        try:
+            snap = _collect_hardware_now()
+            with _HW_LOCK:
+                _HW_CACHE = snap
+        except Exception:
+            pass
+        time.sleep(5.0)
+
+
+def start_background_monitor() -> None:
+    global _MONITOR_STARTED
+    if _MONITOR_STARTED:
+        return
+    _MONITOR_STARTED = True
+    threading.Thread(target=_monitor_loop, daemon=True, name="hw-monitor").start()
+
+
+def get_hardware_snapshot(force: bool = False) -> dict[str, Any]:
+    """Return cached hardware snapshot instantly so UI never freezes."""
+    global _HW_CACHE
+    start_background_monitor()
+    if not force:
+        with _HW_LOCK:
+            if _HW_CACHE is not None:
+                return dict(_HW_CACHE)
+        # Return fast CPU/RAM-only placeholder on very first millisecond before monitor fills GPU data
+        mem = psutil.virtual_memory()
+        return {
+            "cpu_percent": psutil.cpu_percent(interval=None),
+            "cpu_cores_physical": psutil.cpu_count(logical=False) or 1,
+            "cpu_cores_logical": psutil.cpu_count(logical=True) or 1,
+            "ram_used_gb": round(mem.used / (1024**3), 2),
+            "ram_total_gb": round(mem.total / (1024**3), 2),
+            "ram_percent": mem.percent,
+            "disk_free_gb": 0.0,
+            "disk_total_gb": 0.0,
+            "gpus": [],
+            "total_vram_gb": 0.0,
+            "used_vram_gb": 0.0,
+            "ollama_running": False,
+            "running_models": [],
+        }
+    snap = _collect_hardware_now()
+    with _HW_LOCK:
+        _HW_CACHE = snap
+    return dict(snap)
+
+
+def is_ollama_running(url: str | None = None) -> bool:
+    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
+    try:
+        r = _http_get(f"{base}/api/version", timeout=1.2)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def find_ollama_executable() -> str | None:
+    exe = shutil.which("ollama")
+    if exe:
+        return exe
+    candidates = [
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"),
+        r"C:\Program Files\Ollama\ollama.exe",
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def start_ollama_optimized() -> dict[str, Any]:
+    """Start local Ollama server tuned for full PC hardware capacity (multi-GPU + Flash Attention + Q8 KV)."""
+    cfg = load_config()
+    url = str(cfg.get("ollama_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434"
+    if is_ollama_running(url):
+        return {"ok": True, "already_running": True, "message": f"Servidor Ollama conectado em {url}."}
+
+    if not _is_local_ollama_url(url):
+        return {
+            "ok": False,
+            "message": f"Nao foi possivel conectar ao servidor remoto {url}. Verifique o IP, porta e firewall.",
+        }
+
+    exe = find_ollama_executable()
+    if not exe:
+        return {"ok": False, "message": "Executavel do Ollama nao encontrado no PATH ou em AppData."}
+
+    env = os.environ.copy()
+    if cfg.get("flash_attention", True):
+        env["OLLAMA_FLASH_ATTENTION"] = "1"
+    kv = cfg.get("kv_cache_type", "q8_0")
+    if kv:
+        env["OLLAMA_KV_CACHE_TYPE"] = kv
+    env["OLLAMA_NUM_PARALLEL"] = "2"
+    env["OLLAMA_MAX_LOADED_MODELS"] = "2"
+    env["OLLAMA_KEEP_ALIVE"] = str(cfg.get("keep_alive", "15m"))
+
+    gpus = get_gpu_stats()
+    if len(gpus) > 1:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g["index"]) for g in gpus)
+
+    try:
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        subprocess.Popen(
+            [exe, "serve"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=creationflags,
+            startupinfo=_hidden_startupinfo(),
+        )
+    except Exception as e:
+        return {"ok": False, "message": f"Erro ao iniciar Ollama: {e}"}
+
+    for _ in range(25):
+        if is_ollama_running(url):
+            return {
+                "ok": True,
+                "already_running": False,
+                "message": f"Ollama iniciado com aceleracao maxima ({len(gpus)} GPU(s), Flash Attention, KV {kv}).",
+            }
+        time.sleep(0.35)
+
+    return {"ok": False, "message": "Ollama foi iniciado mas ainda nao respondeu na porta 11434."}
+
+
+def list_ollama_models(url: str | None = None) -> list[dict[str, Any]]:
+    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
+    try:
+        r = _http_get(f"{base}/api/tags", timeout=2.5)
+        r.raise_for_status()
+        data = r.json()
+        models = []
+        for m in data.get("models", []):
+            size_gb = round(m.get("size", 0) / (1024**3), 2)
+            details = m.get("details", {}) or {}
+            models.append(
+                {
+                    "name": m.get("name", ""),
+                    "size_gb": size_gb,
+                    "family": details.get("family", ""),
+                    "parameter_size": details.get("parameter_size", ""),
+                    "quantization": details.get("quantization_level", ""),
+                    "modified_at": m.get("modified_at", ""),
+                }
+            )
+        return models
+    except Exception:
+        return []
+
+
+def list_running_models(url: str | None = None) -> list[dict[str, Any]]:
+    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
+    try:
+        r = _http_get(f"{base}/api/ps", timeout=1.5)
+        r.raise_for_status()
+        out = []
+        for m in r.json().get("models", []):
+            out.append(
+                {
+                    "name": m.get("name", ""),
+                    "size_vram_gb": round(m.get("size_vram", 0) / (1024**3), 2),
+                    "size_gb": round(m.get("size", 0) / (1024**3), 2),
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def unload_models(model_name: str | None = None, url: str | None = None) -> dict[str, Any]:
+    """Unload running model(s) from GPU VRAM and RAM using Ollama keep_alive=0."""
+    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
+    running = list_running_models(base)
+    targets = [m["name"] for m in running if m.get("name")]
+    if model_name and model_name not in targets:
+        targets.append(model_name)
+
+    if not targets:
+        get_hardware_snapshot(force=True)
+        return {"ok": True, "unloaded": [], "message": "Nenhum modelo carregado na memoria."}
+
+    unloaded: list[str] = []
+    errors: list[str] = []
+    local = _is_local_ollama_url(base)
+    t = httpx.Timeout(10.0, connect=1.5)
+    with httpx.Client(trust_env=not local, timeout=t) as client:
+        for name in targets:
+            try:
+                r = client.post(f"{base}/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
+                if r.status_code == 200:
+                    unloaded.append(name)
+                else:
+                    errors.append(f"{name}: HTTP {r.status_code}")
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+
+    # Refresh hardware snapshot so VRAM drop shows immediately in the UI
+    time.sleep(0.4)
+    get_hardware_snapshot(force=True)
+
+    if errors and not unloaded:
+        return {"ok": False, "unloaded": [], "message": "Erro ao descarregar: " + "; ".join(errors)}
+    return {
+        "ok": True,
+        "unloaded": unloaded,
+        "message": f"Modelo(s) descarregado(s) da memoria: {', '.join(unloaded)}",
+    }

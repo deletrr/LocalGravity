@@ -1,0 +1,439 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import agent, database, debug_log, hardware, learning_db, skills_manager, tools
+from .config import get_frontend_dir, load_config, save_config
+
+app = FastAPI(title="LocalGravity API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def _log_requests(request: Request, call_next):
+    path = request.url.path
+    if path == "/api/debug/log":
+        return await call_next(request)
+    t0 = time.perf_counter()
+    try:
+        resp = await call_next(request)
+        ms = int((time.perf_counter() - t0) * 1000)
+        if not path.startswith("/assets") or ms > 200:
+            debug_log.log_event("HTTP", f"{request.method} {path} -> {resp.status_code} ({ms}ms)")
+        return resp
+    except Exception as exc:
+        ms = int((time.perf_counter() - t0) * 1000)
+        debug_log.log_event("HTTP", f"{request.method} {path} -> EXCEPTION ({ms}ms): {exc}")
+        raise
+
+
+class DebugLogReq(BaseModel):
+    source: str = "FRONTEND"
+    message: str
+
+
+@app.post("/api/debug/log")
+def write_frontend_log(req: DebugLogReq) -> dict[str, Any]:
+    debug_log.log_event(req.source, req.message)
+    return {"ok": True}
+
+database.init_db()
+learning_db.init_learning_db()
+
+
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
+
+class CreateConversationReq(BaseModel):
+    title: str = "Nova Conversa"
+    model: str = ""
+    workspace: str = ""
+
+
+class ChatReq(BaseModel):
+    conversation_id: str
+    message: str
+    model: str
+    workspace: str
+    images: list[str] = []
+    execution_mode: str | None = None
+
+
+class ApprovalReq(BaseModel):
+    approval_id: str
+    approved: bool
+
+
+class FileWriteReq(BaseModel):
+    path: str
+    content: str
+
+
+class TerminalReq(BaseModel):
+    command: str
+    cwd: str
+
+
+class SkillToggleReq(BaseModel):
+    enabled: bool
+
+
+class SkillCreateReq(BaseModel):
+    skill_id: str
+    name: str
+    description: str
+    instructions: str
+
+
+class PullModelReq(BaseModel):
+    model: str
+
+
+class UnloadModelReq(BaseModel):
+    model: str | None = None
+
+
+class OpenUrlReq(BaseModel):
+    url: str
+
+
+class FeedbackReq(BaseModel):
+    conversation_id: str
+    message_id: str
+    rating: int  # 1 or -1
+    model: str = ""
+    user_prompt: str = ""
+    assistant_response: str = ""
+    tools_used: str = ""
+    note: str = ""
+
+
+class RewindReq(BaseModel):
+    message_id: str
+    include_target: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Health, Hardware & Ollama
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "ollama_running": hardware.is_ollama_running()}
+
+
+@app.get("/api/hardware")
+def get_hw() -> dict[str, Any]:
+    return hardware.get_hardware_snapshot()
+
+
+@app.post("/api/ollama/start")
+async def start_ollama() -> dict[str, Any]:
+    return await asyncio.to_thread(hardware.start_ollama_optimized)
+
+
+@app.post("/api/ollama/stop")
+async def stop_ollama() -> dict[str, Any]:
+    return await asyncio.to_thread(hardware.stop_local_ollama)
+
+
+@app.get("/api/models")
+def get_models() -> dict[str, Any]:
+    running = hardware.is_ollama_running()
+    models = hardware.list_ollama_models() if running else []
+    return {"ollama_running": running, "models": models}
+
+
+@app.post("/api/models/unload")
+async def unload_model(req: UnloadModelReq) -> dict[str, Any]:
+    hardware.log_ollama_activity(f"Descarregando modelo(s) da VRAM/RAM (alvo={req.model or 'todos'})...")
+    res = await asyncio.to_thread(hardware.unload_models, req.model)
+    hardware.log_ollama_activity(res.get("message", "Unload finalizado."))
+    return res
+
+
+@app.get("/api/ollama/logs")
+def ollama_logs(tail: int = 100) -> dict[str, Any]:
+    return hardware.get_ollama_logs(tail=tail)
+
+
+@app.post("/api/ollama/logs/clear")
+def ollama_logs_clear() -> dict[str, Any]:
+    hardware.clear_ollama_activity()
+    return {"ok": True}
+
+
+@app.post("/api/open-url")
+def open_external_url(req: OpenUrlReq) -> dict[str, Any]:
+    import webbrowser
+
+    url = req.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "URL invalida.")
+    webbrowser.open(url)
+    return {"ok": True, "url": url}
+
+
+@app.post("/api/models/update-all")
+async def update_all_models():
+    cfg = load_config()
+    base = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
+    models = hardware.list_ollama_models(base)
+
+    async def gen():
+        if not models:
+            yield f"data: {json.dumps({'status': 'Nenhum modelo instalado para atualizar.', 'done': True})}\n\n"
+            return
+        total_m = len(models)
+        hardware.log_ollama_activity(f"Iniciando atualizacao de {total_m} modelo(s)...")
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                for idx, m in enumerate(models, 1):
+                    mname = m["name"]
+                    hardware.log_ollama_activity(f"[{idx}/{total_m}] Verificando atualizacao para {mname}...")
+                    yield f"data: {json.dumps({'model': mname, 'index': idx, 'total_models': total_m, 'status': f'[{idx}/{total_m}] Verificando {mname}...'})}\n\n"
+                    async with client.stream("POST", f"{base}/api/pull", json={"name": mname, "stream": True}) as r:
+                        async for line in r.aiter_lines():
+                            if not line.strip():
+                                continue
+                            try:
+                                obj = json.loads(line)
+                                obj["model"] = mname
+                                obj["index"] = idx
+                                obj["total_models"] = total_m
+                                yield f"data: {json.dumps(obj)}\n\n"
+                            except Exception:
+                                pass
+                    hardware.log_ollama_activity(f"[{idx}/{total_m}] {mname} atualizado.")
+            yield f"data: {json.dumps({'status': f'Todos os {total_m} modelos verificados e atualizados.', 'done': True})}\n\n"
+        except Exception as e:
+            hardware.log_ollama_activity(f"Erro ao atualizar modelos: {e}")
+            yield f"data: {json.dumps({'error': str(e), 'done': True})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.post("/api/models/pull")
+async def pull_model(req: PullModelReq):
+    cfg = load_config()
+    base = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
+
+    async def gen():
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream("POST", f"{base}/api/pull", json={"name": req.model, "stream": True}) as r:
+                    async for line in r.aiter_lines():
+                        if line.strip():
+                            yield f"data: {line}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    return load_config()
+
+
+@app.post("/api/settings")
+def update_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    return save_config(updates)
+
+
+# ---------------------------------------------------------------------------
+# Conversations & Agent Chat
+# ---------------------------------------------------------------------------
+
+@app.get("/api/conversations")
+def list_convs() -> list[dict[str, Any]]:
+    return database.list_conversations()
+
+
+@app.post("/api/conversations")
+def create_conv(req: CreateConversationReq) -> dict[str, Any]:
+    cfg = load_config()
+    return database.create_conversation(
+        title=req.title,
+        model=req.model or cfg.get("default_model", ""),
+        workspace=req.workspace or cfg.get("workspace", str(Path.home() / "Desktop")),
+    )
+
+
+@app.get("/api/conversations/{cid}/messages")
+def get_conv_messages(cid: str) -> list[dict[str, Any]]:
+    msgs = database.get_messages(cid)
+    ratings = learning_db.get_ratings_for_conversation(cid)
+    for m in msgs:
+        fb = ratings.get(m["id"])
+        m["rating"] = fb["rating"] if fb else 0
+        m["feedback_note"] = fb["note"] if fb else ""
+    return msgs
+
+
+@app.post("/api/conversations/{cid}/rewind")
+def rewind_conv(cid: str, req: RewindReq) -> dict[str, Any]:
+    return database.rewind_from_message(cid, req.message_id, include_target=req.include_target)
+
+
+@app.post("/api/feedback")
+def post_feedback(req: FeedbackReq) -> dict[str, Any]:
+    return learning_db.save_feedback(
+        conversation_id=req.conversation_id,
+        message_id=req.message_id,
+        rating=req.rating,
+        model=req.model,
+        user_prompt=req.user_prompt,
+        assistant_response=req.assistant_response,
+        tools_used=req.tools_used,
+        note=req.note,
+    )
+
+
+@app.get("/api/learning/stats")
+def learning_stats() -> dict[str, int]:
+    return learning_db.get_stats()
+
+
+@app.delete("/api/conversations/{cid}")
+def del_conv(cid: str) -> dict[str, Any]:
+    database.delete_conversation(cid)
+    return {"ok": True}
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(req: ChatReq):
+    return StreamingResponse(
+        agent.run_agent_stream(
+            conversation_id=req.conversation_id,
+            user_message=req.message,
+            model=req.model,
+            workspace=req.workspace,
+            images_b64=req.images,
+            execution_mode=req.execution_mode,
+        ),
+        media_type="text/event-stream",
+    )
+
+
+@app.post("/api/chat/cancel/{run_id}")
+def cancel_chat(run_id: str) -> dict[str, Any]:
+    return {"ok": agent.cancel_run(run_id)}
+
+
+@app.post("/api/chat/approve")
+def approve_tool(req: ApprovalReq) -> dict[str, Any]:
+    return {"ok": agent.resolve_approval(req.approval_id, req.approved)}
+
+
+# ---------------------------------------------------------------------------
+# Workspace Files & Editor
+# ---------------------------------------------------------------------------
+
+@app.get("/api/files/tree")
+def file_tree(path: str) -> dict[str, Any]:
+    root = Path(path)
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(404, "Diretório não encontrado.")
+    ignore = {".git", "__pycache__", "node_modules", ".venv", "venv"}
+    items = []
+    try:
+        for entry in sorted(root.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if entry.name in ignore:
+                continue
+            items.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry),
+                    "is_dir": entry.is_dir(),
+                    "size": entry.stat().st_size if entry.is_file() else 0,
+                }
+            )
+    except PermissionError:
+        pass
+    return {"path": str(root), "parent": str(root.parent), "items": items[:300]}
+
+
+@app.get("/api/files/read")
+def file_read(path: str) -> dict[str, Any]:
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        raise HTTPException(404, "Arquivo não encontrado.")
+    if p.stat().st_size > 2_000_000:
+        raise HTTPException(400, "Arquivo muito grande para o editor (>2MB).")
+    return {"path": str(p), "name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
+
+
+@app.post("/api/files/write")
+def file_write(req: FileWriteReq) -> dict[str, Any]:
+    p = Path(req.path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(req.content, encoding="utf-8", newline="\n")
+    return {"ok": True, "path": str(p)}
+
+
+# ---------------------------------------------------------------------------
+# Quick Terminal
+# ---------------------------------------------------------------------------
+
+@app.post("/api/terminal/run")
+async def run_term(req: TerminalReq) -> dict[str, Any]:
+    return await asyncio.to_thread(tools.tool_run_command, {"command": req.command, "cwd": req.cwd}, req.cwd)
+
+
+# ---------------------------------------------------------------------------
+# Skills
+# ---------------------------------------------------------------------------
+
+@app.get("/api/skills")
+def get_skills() -> list[dict[str, Any]]:
+    return skills_manager.list_skills()
+
+
+@app.post("/api/skills/{skill_id}/toggle")
+def toggle_skill(skill_id: str, req: SkillToggleReq) -> list[dict[str, Any]]:
+    return skills_manager.toggle_skill(skill_id, req.enabled)
+
+
+@app.post("/api/skills")
+def create_skill(req: SkillCreateReq) -> dict[str, Any]:
+    return skills_manager.create_skill(req.skill_id, req.name, req.description, req.instructions)
+
+
+# ---------------------------------------------------------------------------
+# Static Frontend
+# ---------------------------------------------------------------------------
+
+FRONTEND_DIR = get_frontend_dir()
+if FRONTEND_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR)), name="assets")
+
+
+@app.get("/")
+def serve_index():
+    idx = FRONTEND_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(404, f"index.html não encontrado em {FRONTEND_DIR}")
+    return FileResponse(str(idx))

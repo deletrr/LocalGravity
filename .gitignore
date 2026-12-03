@@ -1,0 +1,13 @@
+.venv/
+_runtime/
+build/
+dist/
+*.spec
+*.exe
+*.lnk
+*.zip
+data/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

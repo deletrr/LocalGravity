@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalGravity - Local Agentic Studio</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOPBAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" fill="none">
+            <circle cx="12" cy="12" r="9" stroke="url(#g1)" stroke-width="2"/>
+            <ellipse cx="12" cy="12" rx="11" ry="4.2" transform="rotate(-28 12 12)" stroke="url(#g2)" stroke-width="1.6"/>
+            <circle cx="12" cy="12" r="2.6" fill="#38bdf8"/>
+            <defs>
+              <linearGradient id="g1" x1="3" y1="3" x2="21" y2="21">
+                <stop stop-color="#818cf8"/><stop offset="1" stop-color="#38bdf8"/>
+              </linearGradient>
+              <linearGradient id="g2" x1="1" y1="12" x2="23" y2="12">
+                <stop stop-color="#a855f7"/><stop offset="1" stop-color="#22d3ee"/>
+              </linearGradient>
+            </defs>
+          </svg>
+          <span class="brand-name">LocalGravity</span>
+        </div>
+
+        <button id="btnPickWorkspace" class="pill-btn workspace-pill" title="Alterar pasta de trabalho (Workspace)">
+          <span class="tag-prefix">Pasta:</span>
+          <span id="workspaceLabel">Carregando...</span>
+        </button>
+      </div>
+
+      <div class="topbar-center">
+        <div class="control-group">
+          <span id="ollamaDot" class="status-dot offline" title="Status do servidor Ollama"></span>
+          <select id="modelSelect" class="select-pill" title="Selecionar LLM"></select>
+          <button id="btnStartOllama" class="pill-btn" title="Iniciar ou reconectar servidor Ollama">Conectar</button>
+          <button id="btnUnloadModel" class="pill-btn unload-btn" title="Descarrega o modelo da VRAM e RAM para liberar memoria do PC">Desligar Modelo</button>
+        </div>
+
+        <select id="modeSelect" class="select-pill mode-pill" title="Modo de execucao do agente">
+          <option value="auto">Agente Completo (Auto)</option>
+          <option value="confirm">Confirmar Criticos</option>
+          <option value="chat_only">Apenas Chat</option>
+        </select>
+      </div>
+
+      <div class="topbar-right">
+        <button id="hwPill" class="pill-btn hw-pill" title="Abrir monitor de Hardware e configuracoes da LLM">
+          <span id="hwSummary">GPU -- | CPU -- | RAM --</span>
+        </button>
+        <button id="btnToggleInspector" class="pill-btn active" title="Mostrar ou ocultar Painel Direito">Painel</button>
+      </div>
+    </header>
+
+    <!-- MAIN 3-COLUMN WORKSPACE -->
+    <div class="main-grid">
+      <!-- LEFT SIDEBAR -->
+      <aside class="sidebar">
+        <div class="sidebar-tabs">
+          <button class="side-tab active" data-tab="chats">Conversas</button>
+          <button class="side-tab" data-tab="files">Arquivos</button>
+          <button class="side-tab" data-tab="skills">Skills</button>
+        </div>
+
+        <!-- TAB: CHATS -->
+        <div id="tab-chats" class="side-panel active">
+          <button id="btnNewChat" class="primary-btn full-btn">+ Nova Conversa</button>
+          <div id="chatList" class="list-container"></div>
+        </div>
+
+        <!-- TAB: FILES -->
+        <div id="tab-files" class="side-panel">
+          <div class="panel-toolbar">
+            <button id="btnFileUp" class="mini-btn" title="Pasta anterior">Subir</button>
+            <button id="btnFileRefresh" class="mini-btn" title="Atualizar lista">Atualizar</button>
+          </div>
+          <div id="currentDirPath" class="path-crumb"></div>
+          <div id="fileList" class="list-container"></div>
+        </div>
+
+        <!-- TAB: SKILLS -->
+        <div id="tab-skills" class="side-panel">
+          <div class="panel-toolbar">
+            <span class="muted-label">Skills locais (skills/)</span>
+            <button id="btnNewSkill" class="mini-btn">+ Nova</button>
+          </div>
+          <div id="skillList" class="list-container"></div>
+        </div>
+      </aside>
+
+      <!-- CENTER CHAT AREA -->
+      <main class="chat-pane">
+        <div id="messagesContainer" class="messages-scroll">
+          <!-- Welcome screen or messages injected here -->
+        </div>
+
+        <div id="statusBar" class="agent-status-bar hidden">
+          <span class="spinner"></span>
+          <span id="statusText">Pensando...</span>
+        </div>
+
+        <!-- COMPOSER -->
+        <div class="composer-wrap">
+          <div id="slashMenu" class="slash-menu hidden"></div>
+          <div id="attachmentsBar" class="attachments-bar hidden"></div>
+          <div class="composer-box">
+            <textarea id="promptInput" rows="1" placeholder="Digite / para acoes (/editar, /criar, /limpo, /equipe...) ou peca qualquer coisa..."></textarea>
+            <div class="composer-actions">
+              <div class="composer-left-tools">
+                <input type="file" id="imageFileInput" accept="image/*" multiple hidden />
+                <button id="btnSlashMenu" class="mini-btn" title="Ver acoes / (/editar, /criar, /limpo, /equipe...)">/ Acoes</button>
+                <button id="btnAttachImage" class="mini-btn" title="Anexar imagem para analise visual">Anexar Imagem</button>
+                <button id="btnQuickScreenshot" class="mini-btn" title="Capturar e analisar a tela atual">Capturar Tela</button>
+                <span class="hint-text">Enter envia | Shift+Enter nova linha</span>
+              </div>
+              <div class="composer-right-tools">
+                <button id="btnStop" class="danger-btn hidden">Parar</button>
+                <button id="btnSend" class="primary-btn">Enviar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- RIGHT INSPECTOR PANEL -->
+      <aside id="inspectorPanel" class="inspector">
+        <div class="sidebar-tabs">
+          <button class="insp-tab active" data-tab="editor">Editor</button>
+          <button class="insp-tab" data-tab="terminal">Terminal</button>
+          <button class="insp-tab" data-tab="ollama">Ollama Log</button>
+          <button class="insp-tab" data-tab="hardware">Hardware</button>
+        </div>
+
+        <!-- INSPECTOR: EDITOR -->
+        <div id="insp-editor" class="insp-panel active">
+          <div class="panel-toolbar">
+            <span id="editorFilePath" class="path-crumb inline">Nenhum arquivo aberto</span>
+            <div class="btn-row">
+              <button id="btnSendFileToChat" class="mini-btn" title="Referenciar este arquivo no chat">Enviar ao Chat</button>
+              <button id="btnSaveFile" class="mini-btn accent">Salvar</button>
+            </div>
+          </div>
+          <textarea id="editorTextarea" class="code-editor" spellcheck="false" placeholder="Clique em um arquivo no explorador a esquerda para visualizar ou editar aqui..."></textarea>
+        </div>
+
+        <!-- INSPECTOR: TERMINAL -->
+        <div id="insp-terminal" class="insp-panel">
+          <div class="panel-toolbar">
+            <span class="muted-label">PowerShell no Workspace</span>
+            <button id="btnClearTerm" class="mini-btn">Limpar</button>
+          </div>
+          <pre id="termOutput" class="term-output">LocalGravity PowerShell Ready.</pre>
+          <div class="term-input-row">
+            <span class="term-prompt">PS&gt;</span>
+            <input id="termInput" type="text" placeholder="Digite um comando PowerShell e pressione Enter..." />
+          </div>
+        </div>
+
+        <!-- INSPECTOR: OLLAMA LIVE LOG TERMINAL -->
+        <div id="insp-ollama" class="insp-panel">
+          <div class="panel-toolbar">
+            <span class="muted-label">Console ao Vivo do Ollama</span>
+            <div class="btn-row">
+              <button id="btnToggleOllamaLog" class="mini-btn">Pausar</button>
+              <button id="btnRefreshOllamaLog" class="mini-btn">Atualizar</button>
+              <button id="btnClearOllamaLog" class="mini-btn">Limpar</button>
+              <button id="btnStopOllamaLog" class="mini-btn unload-btn" title="Encerra todos os processos locais do Ollama">Fechar Ollama</button>
+            </div>
+          </div>
+          <div id="ollamaVramBanner" class="path-crumb">Modelos na VRAM: verificando...</div>
+          <pre id="ollamaLogOutput" class="term-output">Aguardando atividade dos modelos Ollama...</pre>
+        </div>
+
+        <!-- INSPECTOR: HARDWARE & SETTINGS -->
+        <div id="insp-hardware" class="insp-panel">
+          <div class="hw-section">
+            <h4>Telemetria do PC em Tempo Real</h4>
+            <div id="hwCards" class="hw-cards"></div>
+          </div>
+
+          <div class="hw-section">
+            <h4>Servidor da LLM (Local ou Externo)</h4>
+            <label class="field-label">
+              <span class="label-row">
+                <span>Endereco / IP do Servidor Ollama</span>
+                <span class="help-tip" tabindex="0" data-tip="Define onde o servidor Ollama esta rodando. Por padrao usa http://127.0.0.1:11434 (esta maquina). Voce pode informar um IP da rede local (ex: 192.168.1.50:11434) ou um endereco externo para usar LLMs em outro computador.">?</span>
+              </span>
+              <input id="cfgOllamaUrl" type="text" placeholder="http://127.0.0.1:11434" />
+            </label>
+            <div class="btn-row" style="margin-top:8px;">
+              <button id="btnResetLocalUrl" class="mini-btn" style="flex:1;">Usar Local Padrao</button>
+              <button id="btnTestOllamaUrl" class="mini-btn accent" style="flex:1;">Conectar / Testar</button>
+              <button id="btnStopOllamaHw" class="mini-btn unload-btn" title="Encerra todos os processos locais do Ollama">Fechar Ollama</button>
+            </div>
+            <div id="urlStatusMsg" class="muted-label" style="margin-top:6px;"></div>
+          </div>
+
+          <div class="hw-section">
+            <h4>Performance Maxima da LLM Local</h4>
+            <div class="form-grid">
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Contexto (num_ctx)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Quantidade maxima de tokens (palavras/simbolos) que o modelo consegue manter na memoria da conversa atual, incluindo arquivos lidos e historico. Valores maiores permitem analisar projetos maiores, mas usam mais VRAM.">?</span>
+                </span>
+                <input id="cfgNumCtx" type="number" step="1024" min="2048" max="65536" />
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Camadas GPU (num_gpu)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Numero de camadas da rede neural enviadas para as placas de video (VRAM). Use 999 para colocar 100% do modelo nas GPUs e obter velocidade maxima. Use 0 para rodar somente na CPU.">?</span>
+                </span>
+                <input id="cfgNumGpu" type="number" min="0" max="999" />
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Threads CPU (num_thread)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Quantidade de threads do processador usadas para processamento em CPU e preparacao de dados. Recomenda-se manter igual ao numero de threads logicos do seu processador.">?</span>
+                </span>
+                <input id="cfgNumThread" type="number" min="1" max="64" />
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Temperatura</span>
+                  <span class="help-tip" tabindex="0" data-tip="Controla o nivel de criatividade e aleatoriedade das respostas. Valores baixos (0.1 a 0.3) deixam o modelo mais preciso, tecnico e previsivel; valores altos (0.7 a 1.0) deixam mais criativo.">?</span>
+                </span>
+                <input id="cfgTemp" type="number" step="0.05" min="0" max="2" />
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Passos Agente (max_steps)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Limite maximo de acoes consecutivas (ler arquivos, rodar comandos, pesquisar na web) que o agente pode executar automaticamente em uma unica solicitacao antes de encerrar.">?</span>
+                </span>
+                <input id="cfgMaxSteps" type="number" min="1" max="50" />
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>KV Cache (VRAM)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Define a compressao da memoria de contexto (Key-Value Cache) na VRAM. q8_0 reduz bastante o consumo de VRAM mantendo alta qualidade; q4_0 economiza ainda mais memoria para contextos enormes; f16 usa precisao total.">?</span>
+                </span>
+                <select id="cfgKvCache">
+                  <option value="q8_0">q8_0 (Recomendado)</option>
+                  <option value="q4_0">q4_0 (Contexto Max.)</option>
+                  <option value="f16">f16 (Precisao Total)</option>
+                </select>
+              </label>
+            </div>
+            <button id="btnSaveSettings" class="primary-btn full-btn" style="margin-top:10px;">Salvar Configuracoes</button>
+          </div>
+
+          <div class="hw-section">
+            <h4>Modo Multi-Modelo (Especialistas)</h4>
+            <label class="field-label" style="margin-bottom:8px;">
+              <span class="label-row">
+                <span style="display:flex;align-items:center;gap:6px;">
+                  <input id="cfgMultiEnabled" type="checkbox" style="width:auto;" />
+                  <span>Ativar colaboracao multi-modelo</span>
+                </span>
+                <span class="help-tip" tabindex="0" data-tip="Permite que o modelo principal trabalhe em conjunto com outros modelos locais especialistas (codigo, visao e pesquisa) usando delegacao automatica e roteamento visual.">?</span>
+              </span>
+            </label>
+            <div class="form-grid" style="grid-template-columns: 1fr;">
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Especialista Codigo (coder)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo acionado para criar, refatorar e editar arquivos de codigo (HTML, CSS, JS, Python) diretamente no disco. Recomendado: qwen2.5-coder:14b.">?</span>
+                </span>
+                <select id="cfgCoderModel"></select>
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Especialista Visao (vision)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo multimodal acionado automaticamente quando voce anexa imagens ou pede analise de screenshots. Recomendado: gemma4:12b.">?</span>
+                </span>
+                <select id="cfgVisionModel"></select>
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Especialista Pesquisa (research)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo acionado para pesquisar na web com o navegador integrado e sintetizar dados reais. Recomendado: qwen3.5:9b.">?</span>
+                </span>
+                <select id="cfgResearchModel"></select>
+              </label>
+            </div>
+            <button id="btnSaveMultiModel" class="primary-btn full-btn" style="margin-top:10px;">Salvar Multi-Modelo</button>
+          </div>
+
+          <div class="hw-section">
+            <h4>Baixar e Atualizar Modelos Ollama</h4>
+            <div class="pull-row">
+              <input id="pullModelInput" type="text" placeholder="ex: llama3.3, deepseek-r1:14b" />
+              <button id="btnPullModel" class="mini-btn accent">Baixar</button>
+            </div>
+            <button id="btnUpdateAllModels" class="mini-btn full-btn" style="margin-top:8px;">Atualizar Todos os Modelos Instalados</button>
+            <div style="margin-top:8px;">
+              <a href="#" id="linkOllamaLibrary" class="ext-link">Onde achar modelos: catalogo oficial ollama.com/library</a>
+            </div>
+            <div id="pullStatus" class="muted-label" style="margin-top:6px;"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- FLOATING TOOLTIP CONTAINER -->
+  <div id="floatingTooltip" class="floating-tooltip hidden"></div>
+
+  <!-- MODAL: NEW SKILL -->
+  <div id="skillModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>Criar Nova Skill Local</h3>
+      <label>ID (pasta, ex: minha-skill)
+        <input id="newSkillId" type="text" placeholder="automacao-excel" />
+      </label>
+      <label>Nome
+        <input id="newSkillName" type="text" placeholder="Automacao de Planilhas" />
+      </label>
+      <label>Descricao curta
+        <input id="newSkillDesc" type="text" placeholder="Quando e como usar esta skill..." />
+      </label>
+      <label>Instrucoes (Markdown)
+        <textarea id="newSkillInstr" rows="6" placeholder="# Passos e boas praticas..."></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="btnCancelSkill" class="mini-btn">Cancelar</button>
+        <button id="btnConfirmSkill" class="primary-btn">Criar Skill</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
