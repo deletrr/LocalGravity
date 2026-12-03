@@ -94,12 +94,14 @@ def run_specialist_subagent(
 
     messages.append(user_msg)
 
-    options = {
+    options: dict[str, Any] = {
         "temperature": 0.2 if role == "coder" else float(cfg.get("temperature", 0.3)),
         "num_ctx": int(cfg.get("num_ctx", 16384)),
-        "num_gpu": int(cfg.get("num_gpu", 999)),
         "num_thread": int(cfg.get("num_thread", os.cpu_count() or 8)),
     }
+    raw_num_gpu = int(cfg.get("num_gpu", -1))
+    if 0 <= raw_num_gpu < 999:
+        options["num_gpu"] = raw_num_gpu
 
     executed_actions: list[str] = []
     final_text = ""

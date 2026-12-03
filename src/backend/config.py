@@ -43,7 +43,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_steps": 20,
     "temperature": 0.3,
     "num_ctx": 16384,
-    "num_gpu": 999,
+    "num_gpu": -1,
     "num_thread": os.cpu_count() or 8,
     "keep_alive": "15m",
     "flash_attention": True,

@@ -311,12 +311,16 @@ async def run_agent_stream(
             }
         )
 
-    options = {
+    options: dict[str, Any] = {
         "temperature": float(cfg.get("temperature", 0.3)),
         "num_ctx": int(cfg.get("num_ctx", 16384)),
-        "num_gpu": int(cfg.get("num_gpu", 999)),
         "num_thread": int(cfg.get("num_thread", os.cpu_count() or 8)),
     }
+    raw_num_gpu = int(cfg.get("num_gpu", -1))
+    # Only pass explicit num_gpu when user sets a manual layer count (0..998).
+    # -1 (Auto) or 999 lets Ollama auto-split across all GPUs + system RAM for heavy models (e.g. 26B+).
+    if 0 <= raw_num_gpu < 999:
+        options["num_gpu"] = raw_num_gpu
 
     final_assistant_text = ""
     final_thinking_text = ""
@@ -374,6 +378,15 @@ async def run_agent_stream(
                 async with client.stream("POST", f"{ollama_url}/api/chat", json=payload) as resp:
                     if resp.status_code != 200:
                         err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                        # Auto-fallback on CUDA/VRAM out-of-memory for heavy models (e.g. 26B+)
+                        if "out of memory" in err_body.lower() and options.get("num_ctx", 8192) > 8192:
+                            options.pop("num_gpu", None)
+                            options["num_ctx"] = 8192
+                            hardware.log_ollama_activity(
+                                f"[OOM FALLBACK] {active_model} excedeu VRAM — tentando novamente com auto-offload GPU+RAM e num_ctx=8192"
+                            )
+                            yield sse("status", {"message": f"Ajustando {active_model} para GPU+RAM (num_ctx=8192)..."})
+                            continue
                         # Some models don't support native tools parameter -> retry without tools
                         if "does not support tools" in err_body.lower() and "tools" in payload:
                             payload.pop("tools", None)

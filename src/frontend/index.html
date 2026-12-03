@@ -261,9 +261,9 @@
               <label class="field-label">
                 <span class="label-row">
                   <span>Camadas GPU (num_gpu)</span>
-                  <span class="help-tip" tabindex="0" data-tip="Numero de camadas da rede neural enviadas para as placas de video (VRAM). Use 999 para colocar 100% do modelo nas GPUs e obter velocidade maxima. Use 0 para rodar somente na CPU.">?</span>
+                  <span class="help-tip" tabindex="0" data-tip="Numero de camadas enviadas para a VRAM. Use -1 (Recomendado / Automatico) para o Ollama usar o maximo das GPUs e jogar o excedente de modelos grandes (ex: 26B+) para a RAM sem dar erro de memoria. Use 0 para rodar somente na CPU.">?</span>
                 </span>
-                <input id="cfgNumGpu" type="number" min="0" max="999" />
+                <input id="cfgNumGpu" type="number" min="-1" max="999" />
               </label>
 
               <label class="field-label">

@@ -22,7 +22,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 ## 2. Instalacao e Como Executar
 
 ### Opcao A - Usando o Release Compilado (Mais Rapido)
-1. Baixe o arquivo `LocalGravity-v1.0.1-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
+1. Baixe o arquivo `LocalGravity-v1.0.2-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
 2. Extraia o conteudo em uma pasta de sua preferencia (ex: `C:\Users\SeuUsuario\Desktop\LocalGravity`).
 3. Certifique-se de ter o **Ollama** instalado e ao menos um modelo baixado, por exemplo:
    ```powershell
