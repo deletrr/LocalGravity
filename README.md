@@ -22,7 +22,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 ## 2. Instalacao e Como Executar
 
 ### Opcao A - Usando o Release Compilado (Mais Rapido)
-1. Baixe o arquivo `LocalGravity-v1.0.4-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
+1. Baixe o arquivo `LocalGravity-v1.0.5-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
 2. Extraia o conteudo em uma pasta de sua preferencia (ex: `C:\Users\SeuUsuario\Desktop\LocalGravity`).
 3. Certifique-se de ter o **Ollama** instalado e ao menos um modelo baixado, por exemplo:
    ```powershell
@@ -72,7 +72,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
   - **Editor**: visualizacao e edicao direta de arquivos de codigo, texto ou skills.
   - **Terminal**: console PowerShell integrado rodando no workspace ativo.
   - **Ollama Log**: console ao vivo mostrando modelos carregados na VRAM, atividade em tempo real do LocalGravity/Multi-Modelo (incluindo tokens/s) e o `server.log` oficial do Ollama, com botoes **Pausar**, **Atualizar**, **Limpar** e **Fechar Ollama**.
-  - **Hardware**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; configuracao do **Modo Multi-Modelo**; download de novos modelos (com link direto para o catalogo oficial `ollama.com/library`) e botao **Atualizar Todos os Modelos Instalados**.
+  - **Hardware**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; configuracao do **Modo Multi-Modelo**; seletores dedicados de **Modelos de Criacao de Midia (Imagem, Video e Audio)**; instalacao de modelos do **Ollama** e do **Hugging Face** (tanto GGUF via `hf.co/...` quanto download local de modelos Diffusers/Audio/Video em `data/hf_models/`, com suporte a Token HF opcional); e botao **`?`** na area de download com **dicas atualizadas ao vivo** dos principais modelos em alta no Hugging Face e Ollama.
 
 ---
 

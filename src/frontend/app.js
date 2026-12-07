@@ -13,6 +13,10 @@ const state = {
   activeTabId: null,
   convFiles: [], // [{path, name, action}]
   convTasks: [], // [{id, name, label, ok, output, arguments}]
+  ollamaModels: [],
+  hfModels: [],
+  modelRecommendations: null,
+  activeTipsCat: "image",
 };
 
 const DESIGN_DEFAULTS = { theme: "dark", uiFont: 13.5, codeFont: 12.5 };
@@ -507,6 +511,7 @@ async function init() {
   refreshConversations().then(() => debugLog("refreshConversations() ok")).catch((e) => debugLog("refreshConversations() ERRO: " + e.message));
   refreshSkills().then(() => debugLog("refreshSkills() ok")).catch((e) => debugLog("refreshSkills() ERRO: " + e.message));
   refreshModels().then(() => debugLog("refreshModels() ok")).catch((e) => debugLog("refreshModels() ERRO: " + e.message));
+  refreshHfModels().then(() => debugLog("refreshHfModels() ok")).catch((e) => debugLog("refreshHfModels() ERRO: " + e.message));
   refreshHardware().then(() => debugLog("refreshHardware() ok")).catch((e) => debugLog("refreshHardware() ERRO: " + e.message));
   browseFiles(state.workspace).then(() => debugLog("browseFiles() ok")).catch((e) => debugLog("browseFiles() ERRO: " + e.message));
   setInterval(() => {
@@ -535,6 +540,177 @@ async function loadSettings() {
   $("cfgMaxSteps").value = cfg.max_steps || 20;
   $("cfgKvCache").value = cfg.kv_cache_type || "q8_0";
   $("cfgMultiEnabled").checked = cfg.multi_model_enabled !== false;
+  if ($("cfgHfToken")) $("cfgHfToken").value = cfg.hf_token || "";
+}
+
+function populateMediaModelSelects() {
+  const mediaSpecs = [
+    { id: "cfgImageGenModel", key: "image_gen_model", cat: "image" },
+    { id: "cfgVideoGenModel", key: "video_gen_model", cat: "video" },
+    { id: "cfgAudioGenModel", key: "audio_gen_model", cat: "audio" },
+  ];
+  mediaSpecs.forEach(({ id, key, cat }) => {
+    const sel = $(id);
+    if (!sel) return;
+    const saved = state.settings[key] || "";
+    sel.innerHTML = "";
+
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "Nenhum configurado";
+    sel.appendChild(noneOpt);
+
+    // Matching HF models first, then other HF models
+    const sortedHf = [...(state.hfModels || [])].sort((a, b) => (a.category === cat ? -1 : 1) - (b.category === cat ? -1 : 1));
+    sortedHf.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = `hf:${m.repo_id}`;
+      const sizeTxt = m.size_mb > 0 ? ` - ${m.size_mb} MB` : "";
+      opt.textContent = `[HF ${m.category}] ${m.repo_id}${sizeTxt}`;
+      sel.appendChild(opt);
+    });
+
+    (state.ollamaModels || []).forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = `ollama:${m.name}`;
+      opt.textContent = `[Ollama] ${m.name} (${m.size_gb} GB)`;
+      sel.appendChild(opt);
+    });
+
+    if (saved) {
+      const exists = [...sel.options].some((o) => o.value === saved);
+      if (!exists) {
+        const custom = document.createElement("option");
+        custom.value = saved;
+        custom.textContent = saved;
+        sel.appendChild(custom);
+      }
+      sel.value = saved;
+    }
+  });
+}
+
+async function refreshHfModels() {
+  try {
+    const data = await api("/api/hf/installed");
+    state.hfModels = data.models || [];
+    populateMediaModelSelects();
+    const box = $("hfInstalledList");
+    if (!box) return;
+    if (!state.hfModels.length) {
+      box.innerHTML = '<div class="muted-label">Nenhum modelo Hugging Face instalado localmente ainda.</div>';
+      return;
+    }
+    box.innerHTML = state.hfModels
+      .map((m) => {
+        const sizeLabel = m.size_mb > 0 ? `${m.size_mb} MB` : "cache HF";
+        const removeBtn =
+          m.origin === "localgravity"
+            ? `<button class="mini-btn unload-btn" onclick="deleteHfModel('${escapeHtml(m.slug)}')">Remover</button>`
+            : "";
+        return `
+          <div class="hf-inst-item">
+            <div class="hf-inst-meta">
+              <span class="hf-inst-name" title="${escapeHtml(m.repo_id)}">${escapeHtml(m.repo_id)}</span>
+              <span class="hf-inst-sub">${escapeHtml(m.category)} | ${sizeLabel}</span>
+            </div>
+            <div class="btn-row">
+              <button class="mini-btn" onclick="assignHfMediaModel('${escapeHtml(m.repo_id)}', '${escapeHtml(m.category)}')">Usar</button>
+              ${removeBtn}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  } catch (_) {}
+}
+
+window.assignHfMediaModel = async function (repoId, cat) {
+  const map = { image: "cfgImageGenModel", video: "cfgVideoGenModel", audio: "cfgAudioGenModel" };
+  const keyMap = { image: "image_gen_model", video: "video_gen_model", audio: "audio_gen_model" };
+  const targetId = map[cat] || "cfgImageGenModel";
+  const key = keyMap[cat] || "image_gen_model";
+  const val = `hf:${repoId}`;
+  if ($(targetId)) $(targetId).value = val;
+  const updated = await api("/api/settings", { method: "POST", body: JSON.stringify({ [key]: val }) });
+  state.settings = updated;
+  populateMediaModelSelects();
+};
+
+window.deleteHfModel = async function (slug) {
+  if (!confirm("Remover os arquivos locais deste modelo Hugging Face?")) return;
+  try {
+    await api(`/api/hf/installed/${encodeURIComponent(slug)}`, { method: "DELETE" });
+    await refreshHfModels();
+  } catch (e) {
+    alert("Erro ao remover modelo: " + e.message);
+  }
+};
+
+async function loadModelRecommendations(force = false) {
+  const listEl = $("modelTipsList");
+  const metaEl = $("modelTipsMeta");
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="muted-label">Consultando tendencias ao vivo no Hugging Face e Ollama...</div>';
+  try {
+    const data = await api(`/api/models/recommendations?force=${force ? "true" : "false"}`, { timeoutMs: 18000 });
+    state.modelRecommendations = data;
+    const ts = formatMsgTimestamp(data.updated_at);
+    const srcTxt = data.source_status === "live" ? "ao vivo" : data.source_status === "partial" ? "parcial" : "offline";
+    if (metaEl) metaEl.textContent = `Dicas (${srcTxt}) - ${ts.short} | Clique para preencher`;
+    renderModelTips();
+  } catch (e) {
+    listEl.innerHTML = `<div class="muted-label">Nao foi possivel atualizar dicas: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function renderModelTips() {
+  const listEl = $("modelTipsList");
+  if (!listEl || !state.modelRecommendations) return;
+  const cat = state.activeTipsCat || "image";
+  const items = (state.modelRecommendations.categories || {})[cat] || [];
+  if (!items.length) {
+    listEl.innerHTML = '<div class="muted-label">Nenhuma recomendacao disponivel nesta categoria.</div>';
+    return;
+  }
+  listEl.innerHTML = "";
+  items.forEach((item) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tip-model-item";
+    const badge = item.source === "ollama" ? "Ollama" : item.source === "huggingface_ollama" ? "HF->Ollama" : "HuggingFace";
+    btn.innerHTML = `
+      <div class="tip-model-head">
+        <span class="tip-model-id">${escapeHtml(item.id)}</span>
+        <span class="tip-model-badge">${badge}</span>
+      </div>
+      <div class="tip-model-note">${escapeHtml(item.note || "")}</div>
+    `;
+    btn.onclick = () => {
+      const mode = item.install_mode || (cat === "ollama" ? "ollama" : cat === "hf_gguf" ? "ollama_hf" : "hf_local");
+      $("pullSourceSelect").value = mode;
+      updatePullSourceUI();
+      if (mode === "hf_local" && $("hfCategorySelect")) {
+        $("hfCategorySelect").value = item.category || "auto";
+      }
+      $("pullModelInput").value = item.id;
+      $("pullModelInput").focus();
+      $("pullStatus").textContent = `Selecionado: ${item.id}. Clique em Instalar para baixar.`;
+    };
+    listEl.appendChild(btn);
+  });
+}
+
+function updatePullSourceUI() {
+  const src = $("pullSourceSelect")?.value || "ollama";
+  const hfBox = $("hfExtraFields");
+  const inp = $("pullModelInput");
+  if (hfBox) hfBox.classList.toggle("hidden", src !== "hf_local");
+  if (inp) {
+    if (src === "ollama") inp.placeholder = "ex: qwen3.5:9b, gemma4:12b, deepseek-r1:14b";
+    else if (src === "ollama_hf") inp.placeholder = "ex: bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M";
+    else inp.placeholder = "ex: stabilityai/sdxl-turbo, Wan-AI/Wan2.1-T2V-1.3B-Diffusers";
+  }
 }
 
 function populateSpecialistSelects(models) {
@@ -581,6 +757,7 @@ async function refreshModels() {
       sel.appendChild(opt);
       return;
     }
+    state.ollamaModels = data.models || [];
     data.models.forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m.name;
@@ -588,6 +765,7 @@ async function refreshModels() {
       sel.appendChild(opt);
     });
     populateSpecialistSelects(data.models);
+    populateMediaModelSelects();
     if (prev && data.models.some((m) => m.name === prev)) {
       sel.value = prev;
     } else {
@@ -736,31 +914,57 @@ async function openConversation(cid) {
   box.scrollTop = box.scrollHeight;
 }
 
+const WELCOME_TIPS = [
+  "Anexe PDFs, Word, Excel, imagens, audio ou video pelo menu + Anexar para analise direta no chat.",
+  "Use o Modo: Descricao Fotografica (ou /descrever) para gerar descricoes tecnicas completas de todos os elementos de uma imagem.",
+  "Voce nao precisa decorar comandos: escreva normalmente e o modelo decide sozinho quando pesquisar, editar arquivos ou rodar testes.",
+  "Digite / no campo de mensagem para abrir atalhos categorizados como /planejar, /corrigir, /revisar, /limpo e /pesquisar.",
+  "Em conversas longas, o LocalGravity comprime o contexto em checkpoints no SQLite para economizar VRAM e retomar exatamente do ultimo ponto.",
+  "Selecione Modo: Direto (Original) quando quiser conversar direto com o modelo no Ollama sem instrucoes extras do agente.",
+  "Anexe videos curtos pelo menu + Anexar: o app extrai quadros-chave automaticamente para modelos visuais.",
+  "Use o painel Hardware a direita para monitorar GPUs, ajustar parametros ou conectar em um servidor Ollama externo na rede.",
+  "Peca pesquisas em tempo real ou comparativos de mercado: o navegador headless integrado consulta paginas dinamicas e traz dados reais.",
+  "Avalie as respostas com Curtir ou Nao Curtir para ensinar suas preferencias ao agente atraves do banco local learning.db.",
+];
+
+let welcomeTipTimer = null;
+let welcomeTipIdx = 0;
+
+function stopWelcomeTips() {
+  if (welcomeTipTimer) {
+    clearInterval(welcomeTipTimer);
+    welcomeTipTimer = null;
+  }
+}
+
 function renderWelcome() {
+  stopWelcomeTips();
+  welcomeTipIdx = Math.floor(Math.random() * WELCOME_TIPS.length);
   $("messagesContainer").innerHTML = `
     <div class="welcome-box">
       <h1>LocalGravity Studio</h1>
-      <p>Seu agente local completo com acesso ao Windows, arquivos, codigo, PDFs/Office, pesquisa na internet, visao computacional e skills, rodando na sua maquina ou em servidor Ollama remoto.</p>
-      <div class="quick-grid">
-        <button class="quick-card" onclick="quickPrompt('Faca um diagnostico completo do meu PC (CPU, RAM, GPUs, temperatura, processos e modelos Ollama carregados).')">
-          <strong>Diagnostico do PC e GPUs</strong>
-          <span>CPU, RAM, GPUs, temperatura e processos</span>
-        </button>
-        <button class="quick-card" onclick="quickPrompt('Pesquise na internet as principais novidades de IA open-source desta semana e me de um resumo com links.')">
-          <strong>Pesquisa na Internet</strong>
-          <span>Busca em tempo real e leitura de paginas</span>
-        </button>
-        <button class="quick-card" onclick="quickPrompt('Liste os arquivos do meu workspace atual e me diga o que existe aqui.')">
-          <strong>Explorar e Editar Workspace</strong>
-          <span>Leitura de codigo, PDF, Word, Excel e diffs</span>
-        </button>
-        <button class="quick-card" onclick="quickPrompt('Tire um screenshot da minha tela agora e descreva o que voce esta vendo.')">
-          <strong>Ver e Controlar a Tela</strong>
-          <span>Captura de tela, analise visual e automacao</span>
-        </button>
+      <p>Seu agente local completo com acesso ao Windows, arquivos, codigo, PDFs/Office, pesquisa na internet, visao computacional e skills.</p>
+      <div class="welcome-tip-wrap" id="welcomeTipBox">
+        <span class="welcome-tip-label">Dica</span>
+        <span class="welcome-tip-text" id="welcomeTipText">${escapeHtml(WELCOME_TIPS[welcomeTipIdx])}</span>
       </div>
     </div>
   `;
+  welcomeTipTimer = setInterval(() => {
+    const el = $("welcomeTipText");
+    if (!el) {
+      stopWelcomeTips();
+      return;
+    }
+    el.classList.add("fading");
+    setTimeout(() => {
+      const currentEl = $("welcomeTipText");
+      if (!currentEl) return;
+      welcomeTipIdx = (welcomeTipIdx + 1) % WELCOME_TIPS.length;
+      currentEl.textContent = WELCOME_TIPS[welcomeTipIdx];
+      currentEl.classList.remove("fading");
+    }, 280);
+  }, 10000);
 }
 
 window.quickPrompt = function (text) {
@@ -939,7 +1143,10 @@ async function resetPromptFromMessage(messageId, promptText, autoResend = false)
 function appendMessageUI(m, lastUserPrompt = "", lastUserMsgId = "") {
   const box = $("messagesContainer");
   const welcome = box.querySelector(".welcome-box");
-  if (welcome) welcome.remove();
+  if (welcome) {
+    stopWelcomeTips();
+    welcome.remove();
+  }
 
   const row = document.createElement("div");
   row.className = `msg-row ${m.role}`;
@@ -1748,38 +1955,116 @@ function bindEvents() {
     setTimeout(() => ($("btnSaveMultiModel").textContent = "Salvar Multi-Modelo"), 1500);
   };
 
-  // Pull Ollama model
-  $("btnPullModel").onclick = async () => {
-    const model = $("pullModelInput").value.trim();
-    if (!model) return;
-    $("pullStatus").textContent = `Baixando ${model}...`;
-    const resp = await fetch("/api/models/pull", {
+  $("btnSaveMediaModels").onclick = async () => {
+    const updated = await api("/api/settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model }),
+      body: JSON.stringify({
+        image_gen_model: $("cfgImageGenModel").value,
+        video_gen_model: $("cfgVideoGenModel").value,
+        audio_gen_model: $("cfgAudioGenModel").value,
+      }),
     });
-    const reader = resp.body.getReader();
-    const dec = new TextDecoder();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = dec.decode(value).split("\n");
-      for (const l of lines) {
-        if (!l.startsWith("data:")) continue;
-        try {
-          const obj = JSON.parse(l.slice(5));
-          if (obj.total && obj.completed) {
-            const pct = Math.round((obj.completed / obj.total) * 100);
-            $("pullStatus").textContent = `${obj.status}: ${pct}%`;
-          } else if (obj.status) {
-            $("pullStatus").textContent = obj.status;
-          } else if (obj.error) {
-            $("pullStatus").textContent = "Erro: " + obj.error;
-          }
-        } catch (_) {}
-      }
+    state.settings = updated;
+    $("btnSaveMediaModels").textContent = "Modelos de Midia Salvos";
+    setTimeout(() => ($("btnSaveMediaModels").textContent = "Salvar Modelos de Midia"), 1500);
+  };
+
+  // Dynamic Model Tips (?) Panel (Hugging Face + Ollama live trending)
+  $("btnModelTips").onclick = () => {
+    const panel = $("modelTipsPanel");
+    const opening = panel.classList.contains("hidden");
+    panel.classList.toggle("hidden");
+    $("btnModelTips").classList.toggle("active", opening);
+    if (opening) {
+      if (state.modelRecommendations) renderModelTips();
+      else loadModelRecommendations(false);
     }
-    await refreshModels();
+  };
+  $("btnCloseModelTips").onclick = () => {
+    $("modelTipsPanel").classList.add("hidden");
+    $("btnModelTips").classList.remove("active");
+  };
+  $("btnRefreshModelTips").onclick = () => loadModelRecommendations(true);
+  document.querySelectorAll(".tips-tab").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".tips-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.activeTipsCat = btn.dataset.cat || "image";
+      renderModelTips();
+    };
+  });
+
+  $("pullSourceSelect").onchange = updatePullSourceUI;
+  updatePullSourceUI();
+
+  // Install / Pull Model (Ollama, Hugging Face GGUF -> Ollama, or Hugging Face Local Media/Diffusers)
+  $("btnPullModel").onclick = async () => {
+    const rawModel = $("pullModelInput").value.trim();
+    if (!rawModel) return;
+    const src = $("pullSourceSelect")?.value || "ollama";
+    const btn = $("btnPullModel");
+    btn.disabled = true;
+    btn.textContent = "Baixando...";
+
+    try {
+      let resp;
+      if (src === "hf_local") {
+        const hfToken = ($("cfgHfToken")?.value || "").trim();
+        if (hfToken && hfToken !== state.settings.hf_token) {
+          state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify({ hf_token: hfToken }) });
+        }
+        const category = $("hfCategorySelect")?.value || "auto";
+        $("pullStatus").textContent = `Iniciando download Hugging Face: ${rawModel}...`;
+        resp = await fetch("/api/hf/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repo_id: rawModel, category, hf_token: hfToken }),
+        });
+      } else {
+        let model = rawModel;
+        if (src === "ollama_hf" && !model.toLowerCase().startsWith("hf.co/") && !model.toLowerCase().includes("huggingface.co/")) {
+          model = `hf.co/${model}`;
+        }
+        $("pullStatus").textContent = `Baixando ${model} no Ollama...`;
+        resp = await fetch("/api/models/pull", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model }),
+        });
+      }
+
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const l of lines) {
+          if (!l.startsWith("data:")) continue;
+          try {
+            const obj = JSON.parse(l.slice(5));
+            if (obj.error) {
+              $("pullStatus").textContent = "Erro: " + obj.error;
+            } else if (obj.total && obj.completed) {
+              const pct = Math.min(100, Math.round((obj.completed / obj.total) * 100));
+              $("pullStatus").textContent = `${obj.status}: ${pct}%`;
+            } else if (obj.status) {
+              $("pullStatus").textContent = obj.status;
+            }
+          } catch (_) {}
+        }
+      }
+      if (src === "hf_local") await refreshHfModels();
+      else await refreshModels();
+    } catch (e) {
+      $("pullStatus").textContent = "Erro no download: " + e.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Instalar";
+    }
   };
 
   // Update ALL installed Ollama models
@@ -1820,10 +2105,14 @@ function bindEvents() {
     }
   };
 
-  // External Ollama library link
+  // External Ollama & Hugging Face library links
   $("linkOllamaLibrary").onclick = async (e) => {
     e.preventDefault();
     await api("/api/open-url", { method: "POST", body: JSON.stringify({ url: "https://ollama.com/library" }) });
+  };
+  $("linkHuggingFaceHub").onclick = async (e) => {
+    e.preventDefault();
+    await api("/api/open-url", { method: "POST", body: JSON.stringify({ url: "https://huggingface.co/models" }) });
   };
 
   // Ollama Live Log controls

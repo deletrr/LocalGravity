@@ -64,6 +64,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "coder_model": "qwen2.5-coder:14b",
     "vision_model": "gemma4:12b",
     "research_model": "qwen3.5:9b",
+    "image_gen_model": "",
+    "video_gen_model": "",
+    "audio_gen_model": "",
+    "hf_token": "",
     "enabled_skills": [],  # empty means all enabled
     "system_prompt_extra": "",
 }

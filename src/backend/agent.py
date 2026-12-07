@@ -10,7 +10,7 @@ from typing import Any, AsyncGenerator
 
 import httpx
 
-from . import database, hardware, learning_db, multi_model, skills_manager, tools
+from . import database, hardware, hf_models, learning_db, multi_model, skills_manager, tools
 from .config import load_config
 
 # Active run cancellation & approval events
@@ -55,6 +55,22 @@ def _build_system_prompt(workspace: str, execution_mode: str, extra: str = "", c
             f"- `research` ({cfg.get('research_model') or 'auto'}): especialista em pesquisa web com navegador integrado.\n"
             "Use `delegate_to_specialist` quando uma subtarefa se beneficiar de outro modelo especialista (por exemplo, delegar edicao pesada de codigo para `coder` ou analise visual para `vision`)."
         )
+
+    media_lines: list[str] = []
+    if cfg.get("image_gen_model"):
+        media_lines.append(f"- Criacao de Imagens: `{cfg['image_gen_model']}`")
+    if cfg.get("video_gen_model"):
+        media_lines.append(f"- Criacao de Videos: `{cfg['video_gen_model']}`")
+    if cfg.get("audio_gen_model"):
+        media_lines.append(f"- Criacao de Audios/Voz: `{cfg['audio_gen_model']}`")
+    hf_installed = hf_models.list_installed_hf_models()
+    if hf_installed:
+        media_lines.append(
+            "- Modelos locais Hugging Face em `data/hf_models/`: "
+            + ", ".join(f"{m['repo_id']} ({m['category']}, {m['path']})" for m in hf_installed[:8])
+        )
+    if media_lines:
+        multi_section += "\n## Modelos de Criacao de Midia Configurados (Imagens, Videos e Audios):\n" + "\n".join(media_lines)
 
     hw = hardware.get_hardware_snapshot()
     gpu_desc = ", ".join(f"{g['name']} ({int(g['vram_total_mb'])}MB)" for g in hw.get("gpus", [])) or "CPU"
