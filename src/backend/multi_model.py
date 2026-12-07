@@ -56,7 +56,10 @@ def run_specialist_subagent(
     hardware.log_ollama_activity(f"[MULTI-MODELO] Acionando especialista '{role}' com modelo {model}...")
 
     role_tool_names: dict[str, list[str]] = {
-        "coder": ["list_directory", "read_file", "write_file", "edit_file", "search_files", "find_files", "download_file", "run_command"],
+        "coder": [
+            "list_directory", "read_file", "write_file", "edit_file", "search_files", "find_files",
+            "download_file", "run_command", "generate_image", "generate_video", "generate_audio",
+        ],
         "research": ["browser_search_and_read", "browser_open", "web_search", "fetch_webpage", "download_file"],
         "vision": ["read_file", "take_screenshot"],
     }

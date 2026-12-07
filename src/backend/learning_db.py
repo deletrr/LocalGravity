@@ -225,6 +225,9 @@ def _extract_touched_files(tool_calls: list[dict[str, Any]] | None) -> list[str]
                 val = str(args.get(key) or "").strip()
                 if val and val not in files:
                     files.append(val)
+        saved_p = str(tc.get("saved_path") or "").strip()
+        if saved_p and saved_p not in files:
+            files.append(saved_p)
     return files
 
 

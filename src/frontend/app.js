@@ -14,9 +14,8 @@ const state = {
   convFiles: [], // [{path, name, action}]
   convTasks: [], // [{id, name, label, ok, output, arguments}]
   ollamaModels: [],
-  hfModels: [],
   modelRecommendations: null,
-  activeTipsCat: "image",
+  activeTipsCat: "popular",
 };
 
 const DESIGN_DEFAULTS = { theme: "dark", uiFont: 13.5, codeFont: 12.5 };
@@ -69,9 +68,9 @@ function registerConversationToolRecord(tc) {
   const args = tc.arguments || {};
   const tname = tc.name;
 
-  // Track files touched in this conversation
-  if (["write_file", "edit_file", "read_file", "download_file"].includes(tname)) {
-    const rawPath = args.path || args.destination || "";
+  // Track files touched in this conversation (including generated media)
+  if (["write_file", "edit_file", "read_file", "download_file", "generate_image", "generate_video", "generate_audio"].includes(tname)) {
+    const rawPath = tc.saved_path || args.path || args.destination || "";
     if (rawPath) {
       const fullPath = normalizeFilePath(rawPath);
       const name = fullPath.split(/[\\/]/).pop() || fullPath;
@@ -511,7 +510,6 @@ async function init() {
   refreshConversations().then(() => debugLog("refreshConversations() ok")).catch((e) => debugLog("refreshConversations() ERRO: " + e.message));
   refreshSkills().then(() => debugLog("refreshSkills() ok")).catch((e) => debugLog("refreshSkills() ERRO: " + e.message));
   refreshModels().then(() => debugLog("refreshModels() ok")).catch((e) => debugLog("refreshModels() ERRO: " + e.message));
-  refreshHfModels().then(() => debugLog("refreshHfModels() ok")).catch((e) => debugLog("refreshHfModels() ERRO: " + e.message));
   refreshHardware().then(() => debugLog("refreshHardware() ok")).catch((e) => debugLog("refreshHardware() ERRO: " + e.message));
   browseFiles(state.workspace).then(() => debugLog("browseFiles() ok")).catch((e) => debugLog("browseFiles() ERRO: " + e.message));
   setInterval(() => {
@@ -540,19 +538,19 @@ async function loadSettings() {
   $("cfgMaxSteps").value = cfg.max_steps || 20;
   $("cfgKvCache").value = cfg.kv_cache_type || "q8_0";
   $("cfgMultiEnabled").checked = cfg.multi_model_enabled !== false;
-  if ($("cfgHfToken")) $("cfgHfToken").value = cfg.hf_token || "";
 }
 
 function populateMediaModelSelects() {
   const mediaSpecs = [
-    { id: "cfgImageGenModel", key: "image_gen_model", cat: "image" },
-    { id: "cfgVideoGenModel", key: "video_gen_model", cat: "video" },
-    { id: "cfgAudioGenModel", key: "audio_gen_model", cat: "audio" },
+    { id: "cfgImageGenModel", key: "image_gen_model" },
+    { id: "cfgVideoGenModel", key: "video_gen_model" },
+    { id: "cfgAudioGenModel", key: "audio_gen_model" },
   ];
-  mediaSpecs.forEach(({ id, key, cat }) => {
+  mediaSpecs.forEach(({ id, key }) => {
     const sel = $(id);
     if (!sel) return;
-    const saved = state.settings[key] || "";
+    const savedRaw = String(state.settings[key] || "").replace(/^ollama:/i, "");
+    const saved = savedRaw.toLowerCase().startsWith("hf:") ? "" : savedRaw;
     sel.innerHTML = "";
 
     const noneOpt = document.createElement("option");
@@ -560,104 +558,30 @@ function populateMediaModelSelects() {
     noneOpt.textContent = "Nenhum configurado";
     sel.appendChild(noneOpt);
 
-    // Matching HF models first, then other HF models
-    const sortedHf = [...(state.hfModels || [])].sort((a, b) => (a.category === cat ? -1 : 1) - (b.category === cat ? -1 : 1));
-    sortedHf.forEach((m) => {
-      const opt = document.createElement("option");
-      opt.value = `hf:${m.repo_id}`;
-      const sizeTxt = m.size_mb > 0 ? ` - ${m.size_mb} MB` : "";
-      opt.textContent = `[HF ${m.category}] ${m.repo_id}${sizeTxt}`;
-      sel.appendChild(opt);
-    });
-
     (state.ollamaModels || []).forEach((m) => {
       const opt = document.createElement("option");
-      opt.value = `ollama:${m.name}`;
-      opt.textContent = `[Ollama] ${m.name} (${m.size_gb} GB)`;
+      opt.value = m.name;
+      opt.textContent = `${m.name} (${m.size_gb} GB)`;
       sel.appendChild(opt);
     });
 
-    if (saved) {
-      const exists = [...sel.options].some((o) => o.value === saved);
-      if (!exists) {
-        const custom = document.createElement("option");
-        custom.value = saved;
-        custom.textContent = saved;
-        sel.appendChild(custom);
-      }
+    if (saved && [...sel.options].some((o) => o.value === saved)) {
       sel.value = saved;
     }
   });
 }
 
-async function refreshHfModels() {
-  try {
-    const data = await api("/api/hf/installed");
-    state.hfModels = data.models || [];
-    populateMediaModelSelects();
-    const box = $("hfInstalledList");
-    if (!box) return;
-    if (!state.hfModels.length) {
-      box.innerHTML = '<div class="muted-label">Nenhum modelo Hugging Face instalado localmente ainda.</div>';
-      return;
-    }
-    box.innerHTML = state.hfModels
-      .map((m) => {
-        const sizeLabel = m.size_mb > 0 ? `${m.size_mb} MB` : "cache HF";
-        const removeBtn =
-          m.origin === "localgravity"
-            ? `<button class="mini-btn unload-btn" onclick="deleteHfModel('${escapeHtml(m.slug)}')">Remover</button>`
-            : "";
-        return `
-          <div class="hf-inst-item">
-            <div class="hf-inst-meta">
-              <span class="hf-inst-name" title="${escapeHtml(m.repo_id)}">${escapeHtml(m.repo_id)}</span>
-              <span class="hf-inst-sub">${escapeHtml(m.category)} | ${sizeLabel}</span>
-            </div>
-            <div class="btn-row">
-              <button class="mini-btn" onclick="assignHfMediaModel('${escapeHtml(m.repo_id)}', '${escapeHtml(m.category)}')">Usar</button>
-              ${removeBtn}
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-  } catch (_) {}
-}
-
-window.assignHfMediaModel = async function (repoId, cat) {
-  const map = { image: "cfgImageGenModel", video: "cfgVideoGenModel", audio: "cfgAudioGenModel" };
-  const keyMap = { image: "image_gen_model", video: "video_gen_model", audio: "audio_gen_model" };
-  const targetId = map[cat] || "cfgImageGenModel";
-  const key = keyMap[cat] || "image_gen_model";
-  const val = `hf:${repoId}`;
-  if ($(targetId)) $(targetId).value = val;
-  const updated = await api("/api/settings", { method: "POST", body: JSON.stringify({ [key]: val }) });
-  state.settings = updated;
-  populateMediaModelSelects();
-};
-
-window.deleteHfModel = async function (slug) {
-  if (!confirm("Remover os arquivos locais deste modelo Hugging Face?")) return;
-  try {
-    await api(`/api/hf/installed/${encodeURIComponent(slug)}`, { method: "DELETE" });
-    await refreshHfModels();
-  } catch (e) {
-    alert("Erro ao remover modelo: " + e.message);
-  }
-};
-
 async function loadModelRecommendations(force = false) {
   const listEl = $("modelTipsList");
   const metaEl = $("modelTipsMeta");
   if (!listEl) return;
-  listEl.innerHTML = '<div class="muted-label">Consultando tendencias ao vivo no Hugging Face e Ollama...</div>';
+  listEl.innerHTML = '<div class="muted-label">Consultando modelos populares no Ollama...</div>';
   try {
-    const data = await api(`/api/models/recommendations?force=${force ? "true" : "false"}`, { timeoutMs: 18000 });
+    const data = await api(`/api/models/recommendations?force=${force ? "true" : "false"}`, { timeoutMs: 15000 });
     state.modelRecommendations = data;
     const ts = formatMsgTimestamp(data.updated_at);
-    const srcTxt = data.source_status === "live" ? "ao vivo" : data.source_status === "partial" ? "parcial" : "offline";
-    if (metaEl) metaEl.textContent = `Dicas (${srcTxt}) - ${ts.short} | Clique para preencher`;
+    const srcTxt = data.source_status === "live" ? "ao vivo" : "offline";
+    if (metaEl) metaEl.textContent = `Dicas Ollama (${srcTxt}) - ${ts.short} | Clique para preencher`;
     renderModelTips();
   } catch (e) {
     listEl.innerHTML = `<div class="muted-label">Nao foi possivel atualizar dicas: ${escapeHtml(e.message)}</div>`;
@@ -667,7 +591,7 @@ async function loadModelRecommendations(force = false) {
 function renderModelTips() {
   const listEl = $("modelTipsList");
   if (!listEl || !state.modelRecommendations) return;
-  const cat = state.activeTipsCat || "image";
+  const cat = state.activeTipsCat || "popular";
   const items = (state.modelRecommendations.categories || {})[cat] || [];
   if (!items.length) {
     listEl.innerHTML = '<div class="muted-label">Nenhuma recomendacao disponivel nesta categoria.</div>';
@@ -678,39 +602,20 @@ function renderModelTips() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "tip-model-item";
-    const badge = item.source === "ollama" ? "Ollama" : item.source === "huggingface_ollama" ? "HF->Ollama" : "HuggingFace";
     btn.innerHTML = `
       <div class="tip-model-head">
         <span class="tip-model-id">${escapeHtml(item.id)}</span>
-        <span class="tip-model-badge">${badge}</span>
+        <span class="tip-model-badge">Ollama</span>
       </div>
       <div class="tip-model-note">${escapeHtml(item.note || "")}</div>
     `;
     btn.onclick = () => {
-      const mode = item.install_mode || (cat === "ollama" ? "ollama" : cat === "hf_gguf" ? "ollama_hf" : "hf_local");
-      $("pullSourceSelect").value = mode;
-      updatePullSourceUI();
-      if (mode === "hf_local" && $("hfCategorySelect")) {
-        $("hfCategorySelect").value = item.category || "auto";
-      }
       $("pullModelInput").value = item.id;
       $("pullModelInput").focus();
-      $("pullStatus").textContent = `Selecionado: ${item.id}. Clique em Instalar para baixar.`;
+      $("pullStatus").textContent = `Selecionado: ${item.id}. Clique em Baixar para instalar no Ollama.`;
     };
     listEl.appendChild(btn);
   });
-}
-
-function updatePullSourceUI() {
-  const src = $("pullSourceSelect")?.value || "ollama";
-  const hfBox = $("hfExtraFields");
-  const inp = $("pullModelInput");
-  if (hfBox) hfBox.classList.toggle("hidden", src !== "hf_local");
-  if (inp) {
-    if (src === "ollama") inp.placeholder = "ex: qwen3.5:9b, gemma4:12b, deepseek-r1:14b";
-    else if (src === "ollama_hf") inp.placeholder = "ex: bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M";
-    else inp.placeholder = "ex: stabilityai/sdxl-turbo, Wan-AI/Wan2.1-T2V-1.3B-Diffusers";
-  }
 }
 
 function populateSpecialistSelects(models) {
@@ -1140,6 +1045,38 @@ async function resetPromptFromMessage(messageId, promptText, autoResend = false)
   }
 }
 
+function renderGeneratedMediaHtml(tc) {
+  if (!tc || !tc.ok || !tc.saved_path) return "";
+  const mediaUrl = `/api/files/media?path=${encodeURIComponent(tc.saved_path)}`;
+  const kind = (tc.media_kind || "").toLowerCase();
+  const fname = tc.saved_path.split(/[\\/]/).pop() || tc.saved_path;
+  if (kind === "image" || tc.name === "generate_image") {
+    return `
+      <div class="gen-media-card">
+        <img src="${mediaUrl}" alt="${escapeHtml(fname)}" loading="lazy" />
+        <div class="gen-media-cap"><span>${escapeHtml(fname)}</span><code>${escapeHtml(tc.saved_path)}</code></div>
+      </div>
+    `;
+  }
+  if (kind === "video" || tc.name === "generate_video") {
+    return `
+      <div class="gen-media-card">
+        <video src="${mediaUrl}" controls preload="metadata"></video>
+        <div class="gen-media-cap"><span>${escapeHtml(fname)}</span><code>${escapeHtml(tc.saved_path)}</code></div>
+      </div>
+    `;
+  }
+  if (kind === "audio" || tc.name === "generate_audio") {
+    return `
+      <div class="gen-media-card">
+        <audio src="${mediaUrl}" controls preload="metadata"></audio>
+        <div class="gen-media-cap"><span>${escapeHtml(fname)}</span><code>${escapeHtml(tc.saved_path)}</code></div>
+      </div>
+    `;
+  }
+  return "";
+}
+
 function appendMessageUI(m, lastUserPrompt = "", lastUserMsgId = "") {
   const box = $("messagesContainer");
   const welcome = box.querySelector(".welcome-box");
@@ -1163,6 +1100,7 @@ function appendMessageUI(m, lastUserPrompt = "", lastUserMsgId = "") {
           <div class="tool-body">ARGS: ${escapeHtml(JSON.stringify(tc.arguments, null, 2))}\n\nSAIDA:\n${escapeHtml(tc.output)}</div>
         </details>
       `;
+      extras += renderGeneratedMediaHtml(tc);
     });
   }
 
@@ -1317,7 +1255,15 @@ async function sendMessage() {
             det.querySelector(".tool-body").textContent =
               `ARGS: ${JSON.stringify(payload.arguments, null, 2)}\n\nSAIDA:\n${payload.output}`;
           }
-          if (["write_file", "edit_file", "delete_path", "move_or_copy", "download_file"].includes(payload.name)) {
+          if (payload.ok && payload.saved_path) {
+            const mediaHtml = renderGeneratedMediaHtml(payload);
+            if (mediaHtml) {
+              const wrap = document.createElement("div");
+              wrap.innerHTML = mediaHtml;
+              liveToolsEl.appendChild(wrap.firstElementChild);
+            }
+          }
+          if (["write_file", "edit_file", "delete_path", "move_or_copy", "download_file", "generate_image", "generate_video", "generate_audio"].includes(payload.name)) {
             browseFiles(state.currentBrowseDir);
           }
           if (payload.name === "create_skill") refreshSkills();
@@ -1969,7 +1915,7 @@ function bindEvents() {
     setTimeout(() => ($("btnSaveMediaModels").textContent = "Salvar Modelos de Midia"), 1500);
   };
 
-  // Dynamic Model Tips (?) Panel (Hugging Face + Ollama live trending)
+  // Dynamic Ollama Model Tips (?) Panel
   $("btnModelTips").onclick = () => {
     const panel = $("modelTipsPanel");
     const opening = panel.classList.contains("hidden");
@@ -1989,50 +1935,25 @@ function bindEvents() {
     btn.onclick = () => {
       document.querySelectorAll(".tips-tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
-      state.activeTipsCat = btn.dataset.cat || "image";
+      state.activeTipsCat = btn.dataset.cat || "popular";
       renderModelTips();
     };
   });
 
-  $("pullSourceSelect").onchange = updatePullSourceUI;
-  updatePullSourceUI();
-
-  // Install / Pull Model (Ollama, Hugging Face GGUF -> Ollama, or Hugging Face Local Media/Diffusers)
+  // Pull Ollama model
   $("btnPullModel").onclick = async () => {
-    const rawModel = $("pullModelInput").value.trim();
-    if (!rawModel) return;
-    const src = $("pullSourceSelect")?.value || "ollama";
+    const model = $("pullModelInput").value.trim();
+    if (!model) return;
     const btn = $("btnPullModel");
     btn.disabled = true;
     btn.textContent = "Baixando...";
-
+    $("pullStatus").textContent = `Baixando ${model} no Ollama...`;
     try {
-      let resp;
-      if (src === "hf_local") {
-        const hfToken = ($("cfgHfToken")?.value || "").trim();
-        if (hfToken && hfToken !== state.settings.hf_token) {
-          state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify({ hf_token: hfToken }) });
-        }
-        const category = $("hfCategorySelect")?.value || "auto";
-        $("pullStatus").textContent = `Iniciando download Hugging Face: ${rawModel}...`;
-        resp = await fetch("/api/hf/download", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ repo_id: rawModel, category, hf_token: hfToken }),
-        });
-      } else {
-        let model = rawModel;
-        if (src === "ollama_hf" && !model.toLowerCase().startsWith("hf.co/") && !model.toLowerCase().includes("huggingface.co/")) {
-          model = `hf.co/${model}`;
-        }
-        $("pullStatus").textContent = `Baixando ${model} no Ollama...`;
-        resp = await fetch("/api/models/pull", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model }),
-        });
-      }
-
+      const resp = await fetch("/api/models/pull", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model }),
+      });
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -2057,13 +1978,12 @@ function bindEvents() {
           } catch (_) {}
         }
       }
-      if (src === "hf_local") await refreshHfModels();
-      else await refreshModels();
+      await refreshModels();
     } catch (e) {
       $("pullStatus").textContent = "Erro no download: " + e.message;
     } finally {
       btn.disabled = false;
-      btn.textContent = "Instalar";
+      btn.textContent = "Baixar";
     }
   };
 
@@ -2105,14 +2025,10 @@ function bindEvents() {
     }
   };
 
-  // External Ollama & Hugging Face library links
+  // External Ollama library link
   $("linkOllamaLibrary").onclick = async (e) => {
     e.preventDefault();
     await api("/api/open-url", { method: "POST", body: JSON.stringify({ url: "https://ollama.com/library" }) });
-  };
-  $("linkHuggingFaceHub").onclick = async (e) => {
-    e.preventDefault();
-    await api("/api/open-url", { method: "POST", body: JSON.stringify({ url: "https://huggingface.co/models" }) });
   };
 
   // Ollama Live Log controls

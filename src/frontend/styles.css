@@ -1010,6 +1010,43 @@ html, body {
   color: var(--muted);
   font-size: 10px;
 }
+
+/* GENERATED MEDIA INLINE PREVIEW */
+.gen-media-card {
+  margin: 8px 0;
+  background: var(--editor-bg);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  max-width: 520px;
+}
+.gen-media-card img, .gen-media-card video {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: #000000;
+}
+.gen-media-card audio {
+  display: block;
+  width: 100%;
+  padding: 8px;
+}
+.gen-media-cap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-strong);
+}
+.gen-media-cap code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
 .pull-row input { flex: 1; }
 
 /* MODAL */

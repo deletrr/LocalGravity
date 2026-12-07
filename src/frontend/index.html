@@ -379,12 +379,12 @@
           </div>
 
           <div class="hw-section">
-            <h4>Modelos de Criacao de Midia (Imagem, Video e Audio)</h4>
+            <h4>Modelos de Criacao de Midia (Ollama)</h4>
             <div class="form-grid" style="grid-template-columns: 1fr;">
               <label class="field-label">
                 <span class="label-row">
                   <span>Criacao de Imagens</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo usado para geracao de imagens (ex: modelos instalados do Hugging Face como FLUX.1-schnell, SDXL Turbo, Z-Image-Turbo ou modelos de imagem no Ollama).">?</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo Ollama acionado automaticamente quando voce pedir para criar uma imagem.">?</span>
                 </span>
                 <select id="cfgImageGenModel"></select>
               </label>
@@ -392,7 +392,7 @@
               <label class="field-label">
                 <span class="label-row">
                   <span>Criacao de Videos</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo usado para geracao de videos a partir de texto ou imagem (ex: Wan2.1-T2V-1.3B, LTX-Video, CogVideoX instalados via Hugging Face).">?</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo Ollama acionado automaticamente quando voce pedir para criar um video.">?</span>
                 </span>
                 <select id="cfgVideoGenModel"></select>
               </label>
@@ -400,80 +400,46 @@
               <label class="field-label">
                 <span class="label-row">
                   <span>Criacao de Audios / Voz</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo usado para sintese de voz (TTS), trilhas musicais e efeitos sonoros (ex: Kokoro-82M, MusicGen, Bark instalados via Hugging Face).">?</span>
+                  <span class="help-tip" tabindex="0" data-tip="Modelo Ollama acionado automaticamente quando voce pedir para criar um audio ou narracao.">?</span>
                 </span>
                 <select id="cfgAudioGenModel"></select>
               </label>
             </div>
             <button id="btnSaveMediaModels" class="primary-btn full-btn" style="margin-top:10px;">Salvar Modelos de Midia</button>
-            <div id="hfInstalledList" class="hf-installed-list"></div>
           </div>
 
           <div class="hw-section">
             <div class="label-row" style="margin-bottom:8px;">
-              <h4 style="margin-bottom:0;">Baixar e Instalar Modelos (Ollama &amp; Hugging Face)</h4>
-              <button id="btnModelTips" class="help-tip" type="button" title="Abrir dicas atualizadas dos principais modelos de Imagem, Video, Audio e LLM no Hugging Face e Ollama">?</button>
+              <h4 style="margin-bottom:0;">Baixar e Atualizar Modelos Ollama</h4>
+              <button id="btnModelTips" class="help-tip" type="button" title="Abrir dicas atualizadas dos principais modelos da biblioteca oficial do Ollama">?</button>
             </div>
 
             <div id="modelTipsPanel" class="model-tips-panel hidden">
               <div class="model-tips-head">
-                <span id="modelTipsMeta" class="muted-label">Tendencias ao vivo (Hugging Face &amp; Ollama)</span>
+                <span id="modelTipsMeta" class="muted-label">Dicas ao vivo (Biblioteca Ollama)</span>
                 <div class="btn-row">
                   <button id="btnRefreshModelTips" class="mini-btn" type="button">Atualizar</button>
                   <button id="btnCloseModelTips" class="mini-btn" type="button">Fechar</button>
                 </div>
               </div>
               <div class="model-tips-tabs">
-                <button class="tips-tab active" data-cat="image" type="button">Imagem</button>
-                <button class="tips-tab" data-cat="video" type="button">Video</button>
-                <button class="tips-tab" data-cat="audio" type="button">Audio</button>
-                <button class="tips-tab" data-cat="ollama" type="button">Ollama</button>
-                <button class="tips-tab" data-cat="hf_gguf" type="button">HF GGUF</button>
+                <button class="tips-tab active" data-cat="popular" type="button">Populares</button>
+                <button class="tips-tab" data-cat="code" type="button">Codigo</button>
+                <button class="tips-tab" data-cat="vision" type="button">Visao</button>
+                <button class="tips-tab" data-cat="reasoning" type="button">Raciocinio</button>
               </div>
               <div id="modelTipsList" class="model-tips-list">
                 <div class="muted-label">Carregando recomendacoes...</div>
               </div>
             </div>
 
-            <label class="field-label" style="margin-bottom:6px;">
-              <span>Origem da Instalacao</span>
-              <select id="pullSourceSelect">
-                <option value="ollama">Ollama (Biblioteca Oficial)</option>
-                <option value="ollama_hf">Hugging Face -&gt; Ollama (GGUF / hf.co)</option>
-                <option value="hf_local">Hugging Face -&gt; Local (Imagem, Video, Audio, Diffusers)</option>
-              </select>
-            </label>
-
-            <div id="hfExtraFields" class="hidden" style="margin-bottom:6px;">
-              <div class="form-grid">
-                <label class="field-label">
-                  <span>Categoria</span>
-                  <select id="hfCategorySelect">
-                    <option value="auto">Automatico</option>
-                    <option value="image">Criacao de Imagem</option>
-                    <option value="video">Criacao de Video</option>
-                    <option value="audio">Criacao de Audio</option>
-                    <option value="llm">LLM / Outro</option>
-                  </select>
-                </label>
-                <label class="field-label">
-                  <span class="label-row">
-                    <span>Token HF (Opcional)</span>
-                    <span class="help-tip" tabindex="0" data-tip="Necessario apenas para repositorios restritos (gated) no Hugging Face, como alguns checkpoints FLUX ou Llama. Fica salvo localmente em data/config.json.">?</span>
-                  </span>
-                  <input id="cfgHfToken" type="password" placeholder="hf_..." />
-                </label>
-              </div>
-            </div>
-
             <div class="pull-row">
-              <input id="pullModelInput" type="text" placeholder="ex: qwen3.5:9b ou stabilityai/sdxl-turbo" />
-              <button id="btnPullModel" class="mini-btn accent">Instalar</button>
+              <input id="pullModelInput" type="text" placeholder="ex: qwen3.5:9b, gemma4:12b, deepseek-r1:14b" />
+              <button id="btnPullModel" class="mini-btn accent">Baixar</button>
             </div>
-            <button id="btnUpdateAllModels" class="mini-btn full-btn" style="margin-top:8px;">Atualizar Todos os Modelos Ollama</button>
-            <div style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">
+            <button id="btnUpdateAllModels" class="mini-btn full-btn" style="margin-top:8px;">Atualizar Todos os Modelos Instalados</button>
+            <div style="margin-top:8px;">
               <a href="#" id="linkOllamaLibrary" class="ext-link">Catalogo oficial Ollama: ollama.com/library</a>
-              <a href="#" id="linkHuggingFaceHub" class="ext-link">Catalogo oficial Hugging Face: huggingface.co/models</a>
             </div>
             <div id="pullStatus" class="muted-label" style="margin-top:6px;"></div>
           </div>

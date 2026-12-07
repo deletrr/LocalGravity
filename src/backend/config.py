@@ -67,7 +67,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_gen_model": "",
     "video_gen_model": "",
     "audio_gen_model": "",
-    "hf_token": "",
     "enabled_skills": [],  # empty means all enabled
     "system_prompt_extra": "",
 }

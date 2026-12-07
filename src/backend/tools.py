@@ -17,7 +17,7 @@ import httpx
 import psutil
 from bs4 import BeautifulSoup
 
-from . import browser_engine, database, hardware, learning_db, multi_model, skills_manager
+from . import browser_engine, database, hardware, learning_db, media_engine, multi_model, skills_manager
 from .config import SCREENSHOTS_DIR
 
 
@@ -819,6 +819,38 @@ def tool_delegate_to_specialist(args: dict[str, Any], workspace: str) -> dict[st
     return multi_model.run_specialist_subagent(role=role, task=task, workspace=workspace, image_path=image_path)
 
 
+def tool_generate_image(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    return media_engine.generate_media(
+        kind="image",
+        prompt=str(args.get("prompt", "")),
+        workspace=workspace,
+        filename=str(args.get("filename", "")),
+        width=int(args.get("width") or 1024),
+        height=int(args.get("height") or 1024),
+        steps=int(args.get("steps") or 4),
+    )
+
+
+def tool_generate_video(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    return media_engine.generate_media(
+        kind="video",
+        prompt=str(args.get("prompt", "")),
+        workspace=workspace,
+        filename=str(args.get("filename", "")),
+        num_frames=int(args.get("num_frames") or 24),
+        fps=int(args.get("fps") or 8),
+    )
+
+
+def tool_generate_audio(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    return media_engine.generate_media(
+        kind="audio",
+        prompt=str(args.get("prompt", "")),
+        workspace=workspace,
+        filename=str(args.get("filename", "")),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tool registry & Ollama JSON Schemas
 # ---------------------------------------------------------------------------
@@ -854,6 +886,9 @@ TOOL_HANDLERS = {
     "query_learning": tool_query_learning,
     "record_lesson": tool_record_lesson,
     "delegate_to_specialist": tool_delegate_to_specialist,
+    "generate_image": tool_generate_image,
+    "generate_video": tool_generate_video,
+    "generate_audio": tool_generate_audio,
 }
 
 CRITICAL_TOOLS = {"run_command", "delete_path", "kill_process", "gui_action"}
@@ -1117,6 +1152,38 @@ OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "image_path": {"type": "string", "description": "Opcional (apenas para role='vision'): caminho da imagem no disco."},
         },
         ["role", "task"],
+    ),
+    _schema(
+        "generate_image",
+        "Aciona automaticamente o modelo Ollama predefinido de Criacao de Imagens para gerar e salvar uma imagem PNG no workspace.",
+        {
+            "prompt": {"type": "string", "description": "Descricao detalhada em ingles ou portugues da imagem a gerar."},
+            "filename": {"type": "string", "description": "Nome opcional do arquivo (ex: banner.png)."},
+            "width": {"type": "integer", "description": "Largura em pixels (padrao 1024)."},
+            "height": {"type": "integer", "description": "Altura em pixels (padrao 1024)."},
+            "steps": {"type": "integer", "description": "Passos de inferencia (padrao 4 para modelos turbo/schnell)."},
+        },
+        ["prompt"],
+    ),
+    _schema(
+        "generate_video",
+        "Aciona automaticamente o modelo predefinido de Criacao de Videos para gerar e salvar um video MP4 no workspace.",
+        {
+            "prompt": {"type": "string", "description": "Descricao detalhada da cena e movimento do video."},
+            "filename": {"type": "string", "description": "Nome opcional do arquivo (ex: clipe.mp4)."},
+            "num_frames": {"type": "integer", "description": "Numero de quadros (padrao 24)."},
+            "fps": {"type": "integer", "description": "Quadros por segundo (padrao 8)."},
+        },
+        ["prompt"],
+    ),
+    _schema(
+        "generate_audio",
+        "Aciona automaticamente o modelo predefinido de Criacao de Audios/Voz (TTS ou musica) para gerar e salvar um arquivo WAV no workspace.",
+        {
+            "prompt": {"type": "string", "description": "Texto a narrar ou descricao da musica/efeito sonoro."},
+            "filename": {"type": "string", "description": "Nome opcional do arquivo (ex: narracao.wav)."},
+        },
+        ["prompt"],
     ),
 ]
 

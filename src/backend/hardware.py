@@ -528,3 +528,83 @@ def unload_models(model_name: str | None = None, url: str | None = None) -> dict
         "unloaded": unloaded,
         "message": f"Modelo(s) descarregado(s) da memoria: {', '.join(unloaded)}",
     }
+
+
+_OLLAMA_RECS_LOCK = threading.Lock()
+_OLLAMA_RECS_TS = 0.0
+_OLLAMA_RECS_DATA: dict[str, Any] | None = None
+
+_OLLAMA_CURATED_RECS: dict[str, list[dict[str, str]]] = {
+    "popular": [
+        {"id": "qwen3.5:9b", "note": "Equilibrado e rapido com ferramentas e visao para 8-16 GB VRAM."},
+        {"id": "gemma4:12b", "note": "Multimodal (visao + texto) com excelente qualidade geral."},
+        {"id": "llama3.3", "note": "Modelo de uso geral da Meta muito forte em dialogo e instrucoes."},
+        {"id": "dolphin3", "note": "Modelo aberto da familia Dolphin para instrucoes diretas."},
+    ],
+    "code": [
+        {"id": "qwen2.5-coder:14b", "note": "Especialista em programacao, refatoracao e criacao de projetos."},
+        {"id": "qwen2.5-coder:7b", "note": "Versao compacta e ultra-rapida para codigo em 8 GB VRAM."},
+        {"id": "deepseek-coder-v2", "note": "Excelente em multiplas linguagens e depuracao de codigo."},
+        {"id": "codellama:13b", "note": "Especialista classico em geracao e analise de codigo."},
+    ],
+    "vision": [
+        {"id": "gemma4:12b", "note": "Alta precisao na leitura e descricao detalhada de imagens."},
+        {"id": "qwen3.5:9b", "note": "Visao + texto + ferramentas em um unico modelo rapido."},
+        {"id": "llava:13b", "note": "Modelo visual consolidado para analise de fotos e telas."},
+        {"id": "minicpm-v", "note": "Modelo visual compacto de alta fidelidade para OCR e imagens."},
+    ],
+    "reasoning": [
+        {"id": "deepseek-r1:14b", "note": "Raciocinio passo a passo para problemas complexos e logica."},
+        {"id": "deepseek-r1:8b", "note": "Versao leve de raciocinio profundo que cabe em 8 GB VRAM."},
+        {"id": "qwq", "note": "Modelo de raciocinio analitico avancado da familia Qwen."},
+        {"id": "phi4", "note": "Modelo compacto da Microsoft muito forte em matematica e logica."},
+    ],
+}
+
+
+def fetch_ollama_recommendations(force: bool = False) -> dict[str, Any]:
+    """Fetch popular Ollama models live from ollama.com/library (cached 15 min) with curated categories."""
+    global _OLLAMA_RECS_TS, _OLLAMA_RECS_DATA
+    now = time.time()
+    if not force:
+        with _OLLAMA_RECS_LOCK:
+            if _OLLAMA_RECS_DATA is not None and (now - _OLLAMA_RECS_TS) < 900.0:
+                return dict(_OLLAMA_RECS_DATA)
+
+    live_popular: list[dict[str, str]] = []
+    try:
+        import re
+        from bs4 import BeautifulSoup
+
+        with httpx.Client(headers={"User-Agent": "LocalGravity/1.0"}, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True) as client:
+            r = client.get("https://ollama.com/library", params={"sort": "popular"})
+            if r.status_code == 200:
+                soup = BeautifulSoup(r.text, "html.parser")
+                seen: set[str] = set()
+                for a in soup.select('a[href^="/library/"]'):
+                    name = str(a.get("href") or "").replace("/library/", "").strip("/")
+                    if not name or "/" in name or name in seen:
+                        continue
+                    seen.add(name)
+                    p = a.find("p")
+                    desc = re.sub(r"\s+", " ", p.get_text(" ", strip=True)) if p else "Modelo popular na biblioteca oficial Ollama."
+                    live_popular.append({"id": name, "note": desc[:130]})
+                    if len(live_popular) >= 6:
+                        break
+    except Exception:
+        pass
+
+    cats = {k: list(v) for k, v in _OLLAMA_CURATED_RECS.items()}
+    if live_popular:
+        cats["popular"] = live_popular
+
+    payload = {
+        "ok": True,
+        "source_status": "live" if live_popular else "fallback",
+        "updated_at": now,
+        "categories": cats,
+    }
+    with _OLLAMA_RECS_LOCK:
+        _OLLAMA_RECS_DATA = payload
+        _OLLAMA_RECS_TS = now
+    return dict(payload)

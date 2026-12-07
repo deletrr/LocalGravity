@@ -72,7 +72,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
   - **Editor**: visualizacao e edicao direta de arquivos de codigo, texto ou skills.
   - **Terminal**: console PowerShell integrado rodando no workspace ativo.
   - **Ollama Log**: console ao vivo mostrando modelos carregados na VRAM, atividade em tempo real do LocalGravity/Multi-Modelo (incluindo tokens/s) e o `server.log` oficial do Ollama, com botoes **Pausar**, **Atualizar**, **Limpar** e **Fechar Ollama**.
-  - **Hardware**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; configuracao do **Modo Multi-Modelo**; seletores dedicados de **Modelos de Criacao de Midia (Imagem, Video e Audio)**; instalacao de modelos do **Ollama** e do **Hugging Face** (tanto GGUF via `hf.co/...` quanto download local de modelos Diffusers/Audio/Video em `data/hf_models/`, com suporte a Token HF opcional); e botao **`?`** na area de download com **dicas atualizadas ao vivo** dos principais modelos em alta no Hugging Face e Ollama.
+  - **Hardware**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; configuracao do **Modo Multi-Modelo**; seletores de **Modelos de Criacao de Midia (Ollama)**; download e atualizacao de modelos do **Ollama** com botao **`?`** de dicas atualizadas ao vivo da biblioteca oficial (`ollama.com/library`).
 
 ---
 
@@ -119,9 +119,10 @@ O arquivo `data/learning.db` armazena duas camadas de memoria persistente:
 
 ---
 
-## 7. Ferramentas Integradas (28 Ferramentas)
+## 7. Ferramentas Integradas (33 Ferramentas)
 
 - **Arquivos e Documentos**: `list_directory`, `read_file` (texto, codigo, PDF, Word `.docx`, Excel `.xlsx`, imagens), `write_file`, `edit_file` (com diff unificado), `search_files` (texto/regex), `find_files` (glob), `move_or_copy`, `delete_path`.
+- **Criacao de Midia (Acionamento Automatico)**: `generate_image`, `generate_video`, `generate_audio` — acionam automaticamente o modelo Ollama predefinido de Imagem, Video ou Audio configurado na aba Hardware sempre que qualquer modelo recebe um pedido de criacao de midia, salvando em `generated_media/` com preview inline no chat e integracao direta com criacao de sites/arquivos.
 - **Controle do Sistema Operacional (Windows)**: `run_command` (PowerShell blindado com UTF-8 automatico, traducao de `&&` para PowerShell 5.1, resolucao automatica de `cwd`, injecao de Python/venv no `PATH` e diagnostico de erros), `get_system_info`, `list_processes`, `kill_process`, `open_app_or_url`, `clipboard_get`, `clipboard_set`, `take_screenshot`, `gui_action` (mouse e teclado via PyAutoGUI).
 - **Internet e Navegador Integrado Headless**: `web_search` (cascata multi-motor: DuckDuckGo HTML, Bing HTML, DDGS-Bing e Google News RSS), `browser_open` (Playwright + Microsoft Edge headless invisivel que executa JavaScript, interage com a pagina e extrai tabelas em Markdown + DOM), `browser_search_and_read`, `fetch_webpage` (com fallback automatico para headless), `download_file`.
 - **Multi-Modelo, Skills e Aprendizado**: `delegate_to_specialist`, `list_skills`, `read_skill`, `create_skill`, `save_memory`, `search_memory`, `query_learning`, `record_lesson`.

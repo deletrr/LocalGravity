@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, database, debug_log, hardware, hf_models, learning_db, skills_manager, tools
+from . import agent, database, debug_log, hardware, learning_db, skills_manager, tools
 from .config import get_frontend_dir, load_config, save_config
 
 app = FastAPI(title="LocalGravity API")
@@ -107,12 +107,6 @@ class SkillCreateReq(BaseModel):
 
 class PullModelReq(BaseModel):
     model: str
-
-
-class HFDownloadReq(BaseModel):
-    repo_id: str
-    category: str = "auto"
-    hf_token: str = ""
 
 
 class UnloadModelReq(BaseModel):
@@ -244,11 +238,6 @@ async def pull_model(req: PullModelReq):
     cfg = load_config()
     base = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
     target_model = req.model.strip()
-    # Allow pasting full https://huggingface.co/org/repo URLs directly for Ollama GGUF pull
-    if "huggingface.co/" in target_model.lower() or target_model.lower().startswith("hf.co/"):
-        repo_id, tag = hf_models.normalize_hf_repo_id(target_model)
-        if "/" in repo_id:
-            target_model = f"hf.co/{repo_id}" + (f":{tag}" if tag else "")
 
     async def gen():
         try:
@@ -265,28 +254,7 @@ async def pull_model(req: PullModelReq):
 
 @app.get("/api/models/recommendations")
 async def get_model_recommendations(force: bool = False) -> dict[str, Any]:
-    return await asyncio.to_thread(hf_models.fetch_recommended_models, force)
-
-
-@app.get("/api/hf/installed")
-def list_hf_installed() -> dict[str, Any]:
-    return {"models": hf_models.list_installed_hf_models()}
-
-
-@app.post("/api/hf/download")
-async def download_hf_model(req: HFDownloadReq):
-    return StreamingResponse(
-        hf_models.download_hf_model_stream(req.repo_id, category=req.category, hf_token=req.hf_token),
-        media_type="text/event-stream",
-    )
-
-
-@app.delete("/api/hf/installed/{slug}")
-def remove_hf_installed(slug: str) -> dict[str, Any]:
-    res = hf_models.delete_installed_hf_model(slug)
-    if not res.get("ok"):
-        raise HTTPException(404, res.get("error", "Modelo nao encontrado."))
-    return res
+    return await asyncio.to_thread(hardware.fetch_ollama_recommendations, force)
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +478,16 @@ def file_read(path: str) -> dict[str, Any]:
     if p.stat().st_size > 2_000_000:
         raise HTTPException(400, "Arquivo muito grande para o editor (>2MB).")
     return {"path": str(p), "name": p.name, "content": p.read_text(encoding="utf-8", errors="replace")}
+
+
+@app.get("/api/files/media")
+def file_media(path: str):
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        raise HTTPException(404, "Arquivo de midia nao encontrado.")
+    if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".wav", ".mp3", ".ogg"):
+        raise HTTPException(400, "Extensao de midia nao suportada para preview.")
+    return FileResponse(str(p))
 
 
 @app.post("/api/files/write")

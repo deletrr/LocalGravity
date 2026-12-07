@@ -10,7 +10,7 @@ from typing import Any, AsyncGenerator
 
 import httpx
 
-from . import database, hardware, hf_models, learning_db, multi_model, skills_manager, tools
+from . import database, hardware, learning_db, media_engine, multi_model, skills_manager, tools
 from .config import load_config
 
 # Active run cancellation & approval events
@@ -63,14 +63,8 @@ def _build_system_prompt(workspace: str, execution_mode: str, extra: str = "", c
         media_lines.append(f"- Criacao de Videos: `{cfg['video_gen_model']}`")
     if cfg.get("audio_gen_model"):
         media_lines.append(f"- Criacao de Audios/Voz: `{cfg['audio_gen_model']}`")
-    hf_installed = hf_models.list_installed_hf_models()
-    if hf_installed:
-        media_lines.append(
-            "- Modelos locais Hugging Face em `data/hf_models/`: "
-            + ", ".join(f"{m['repo_id']} ({m['category']}, {m['path']})" for m in hf_installed[:8])
-        )
     if media_lines:
-        multi_section += "\n## Modelos de Criacao de Midia Configurados (Imagens, Videos e Audios):\n" + "\n".join(media_lines)
+        multi_section += "\n## Modelos de Criacao de Midia Configurados (Ollama):\n" + "\n".join(media_lines)
 
     hw = hardware.get_hardware_snapshot()
     gpu_desc = ", ".join(f"{g['name']} ({int(g['vram_total_mb'])}MB)" for g in hw.get("gpus", [])) or "CPU"
@@ -91,12 +85,13 @@ Responda sempre no idioma do usuário (geralmente Português do Brasil), de form
 - {mode_note}
 
 ## Regras de Operacao (Padrao Antigravity)
-1. **Edicao real obrigatoria**: sempre que o usuario pedir para criar, editar, corrigir ou adicionar algo em um projeto (HTML, CSS, JS, Python, dados, imagens), EXECUTE de fato as ferramentas (`list_directory`, `read_file`, `edit_file`, `write_file`, `download_file`, `run_command`) em TODOS os arquivos necessarios (nao pare na metade; se atualizar `data.js`, atualize tambem `index.html`, `styles.css` e `app.js` quando precisarem refletir a mudanca).
-2. **NUNCA cole arquivos inteiros ou blocos gigantes de codigo no chat** quando o objetivo e alterar arquivos no disco. Salve direto com `write_file`/`edit_file`. Isso evita lentidao e desperdicio de tokens.
-3. **Baixar assets de verdade**: se o usuario pedir para baixar imagens, icones, bibliotecas ou arquivos para o projeto, use `download_file` e salve em pastas locais do projeto (ex: `assets/img/`) usando caminhos relativos (`./assets/img/...`), que funcionam normalmente abrindo o HTML no navegador.
-4. **Pesquisa real**: para dados atualizados, tabelas ou paginas dinamicas (JavaScript), use `browser_search_and_read` ou `browser_open`. Nunca invente dados ficticios.
-5. **Controle do SO e Skills**: use `run_command`, `get_system_info`, `open_app_or_url`, `take_screenshot`, `gui_action` e `read_skill` quando relevantes.
-6. **Estilo da resposta final (curta, direta e sem emojis)**:
+1. **Edicao real obrigatoria**: sempre que o usuario pedir para criar, editar, corrigir ou adicionar algo em um projeto (HTML, CSS, JS, Python, dados, imagens), EXECUTE de fato as ferramentas (`list_directory`, `read_file`, `edit_file`, `write_file`, `download_file`, `generate_image`, `generate_video`, `generate_audio`, `run_command`) em TODOS os arquivos necessarios (nao pare na metade; se atualizar `data.js`, atualize tambem `index.html`, `styles.css` e `app.js` quando precisarem refletir a mudanca).
+2. **Geracao de midia via modelo predefinido**: sempre que o usuario pedir para criar/gerar uma imagem, foto, ilustracao, banner, video ou audio/voz, NUNCA diga que nao consegue gerar midia — chame obrigatoriamente `generate_image`, `generate_video` ou `generate_audio`, que acionam automaticamente o modelo predefinido de midia configurado pelo usuario.
+3. **NUNCA cole arquivos inteiros ou blocos gigantes de codigo no chat** quando o objetivo e alterar arquivos no disco. Salve direto com `write_file`/`edit_file`. Isso evita lentidao e desperdicio de tokens.
+4. **Baixar assets de verdade**: se o usuario pedir para baixar imagens, icones, bibliotecas ou arquivos para o projeto, use `download_file` e salve em pastas locais do projeto (ex: `assets/img/`) usando caminhos relativos (`./assets/img/...`), que funcionam normalmente abrindo o HTML no navegador.
+5. **Pesquisa real**: para dados atualizados, tabelas ou paginas dinamicas (JavaScript), use `browser_search_and_read` ou `browser_open`. Nunca invente dados ficticios.
+6. **Controle do SO e Skills**: use `run_command`, `get_system_info`, `open_app_or_url`, `take_screenshot`, `gui_action` e `read_skill` quando relevantes.
+7. **Estilo da resposta final (curta, direta e sem emojis)**:
    - Responda de forma enxuta e objetiva, sem emojis.
    - Liste apenas em topicos curtos quais arquivos foram criados ou alterados e o que mudou em cada um (3 a 8 linhas no total).
    - Nao repita codigo-fonte longo nem despeje arrays/dados extensos na resposta final.
@@ -166,11 +161,41 @@ def _analyze_prompt_intent(prompt: str, slash_cmds: set[str] | list[str], has_im
             low,
         )
     )
-    wants_code_change = bool(
-        {"/editar", "/criar", "/corrigir", "/clonar-design"} & slash_cmds
-        or re.search(
-            r"\b(crie|criar|edite|editar|altere|alterar|atualize|atualizar|adicione|adicionar|remova|remover|corrija|corrigir|refatore|refatorar|construa|gere|implemente|modifique)\b",
+    wants_image_gen = bool(
+        not has_images
+        and re.search(
+            r"\b(crie|criar|gere|gerar|desenhe|desenhar|faca|fazer|renderize|produza)\s+(uma?\s+)?(nova\s+)?(imagem|foto|fotografia|ilustracao|banner|logo|logotipo|icone|capa|arte|desenho|retrato|wallpaper|papel de parede)\b",
             low,
+        )
+    )
+    wants_video_gen = bool(
+        re.search(
+            r"\b(crie|criar|gere|gerar|faca|fazer|produza)\s+(uma?\s+)?(novo\s+)?(video|clipe|animacao|curta)\b",
+            low,
+        )
+    )
+    wants_audio_gen = bool(
+        re.search(
+            r"\b(crie|criar|gere|gerar|faca|fazer|sintetize|narre|produza)\s+(uma?\s+)?(novo\s+)?(audio|musica|trilha|som|voz|narracao|efeito sonoro|locucao)\b",
+            low,
+        )
+    )
+    wants_file_create = bool(
+        {"/criar", "/editar"} & slash_cmds
+        or re.search(
+            r"\b(crie|criar|gere|gerar|salve|salvar|escreva|faca)\s+(uma?\s+)?(novo\s+)?(arquivo|script|codigo|site|pagina|landing|html|css|js|python|json|csv|planilha|documento|relatorio|markdown|readme|pdf|txt)\b",
+            low,
+        )
+    )
+    wants_code_change = bool(
+        wants_file_create
+        or {"/editar", "/criar", "/corrigir", "/clonar-design"} & slash_cmds
+        or (
+            not (wants_image_gen or wants_video_gen or wants_audio_gen)
+            and re.search(
+                r"\b(crie|criar|edite|editar|altere|alterar|atualize|atualizar|adicione|adicionar|remova|remover|corrija|corrigir|refatore|refatorar|construa|gere|implemente|modifique)\b",
+                low,
+            )
         )
     )
     wants_debug = bool(
@@ -188,11 +213,19 @@ def _analyze_prompt_intent(prompt: str, slash_cmds: set[str] | list[str], has_im
     wants_os = bool(
         re.search(r"\b(processo|memoria|ram|cpu|gpu|disco|windows|powershell|pasta|terminal|abrir programa|encerrar|instale|baixe)\b", low)
     )
-    wants_vision = bool(has_images or "/tela" in slash_cmds or re.search(r"\b(screenshot|minha tela|imagem anexada|video anexado|foto)\b", low))
-    is_technical = wants_web or wants_code_change or wants_debug or wants_review or wants_os or has_attachments
+    wants_vision = bool(
+        has_images
+        or "/tela" in slash_cmds
+        or (not wants_image_gen and re.search(r"\b(screenshot|minha tela|imagem anexada|video anexado)\b", low))
+    )
+    is_technical = wants_web or wants_code_change or wants_debug or wants_review or wants_os or has_attachments or wants_file_create
     return {
         "web": wants_web,
         "code_change": wants_code_change,
+        "file_create": wants_file_create,
+        "image_gen": wants_image_gen,
+        "video_gen": wants_video_gen,
+        "audio_gen": wants_audio_gen,
         "debug": wants_debug,
         "review": wants_review,
         "plan": wants_plan,
@@ -234,7 +267,13 @@ def _build_slash_directives(cmds: set[str], intent: dict[str, bool]) -> str:
     # Autonomous decision directives when user did not explicitly type a slash command
     auto_hints: list[str] = []
     if not cmds:
-        if intent["code_change"]:
+        if intent.get("image_gen"):
+            auto_hints.append("O usuario pediu para criar/gerar uma imagem: use `generate_image` (modelo predefinido de imagem) e referencie o arquivo salvo.")
+        if intent.get("video_gen"):
+            auto_hints.append("O usuario pediu para criar/gerar um video: use `generate_video` (modelo predefinido de video) e informe o caminho salvo.")
+        if intent.get("audio_gen"):
+            auto_hints.append("O usuario pediu para criar/gerar um audio/voz: use `generate_audio` (modelo predefinido de audio) e informe o caminho salvo.")
+        if intent["code_change"] or intent.get("file_create"):
             auto_hints.append("O pedido envolve criar/alterar arquivos: inspecione o workspace se necessario, aplique as alteracoes diretamente no disco com `edit_file`/`write_file` e verifique o resultado.")
         if intent["debug"]:
             auto_hints.append("O pedido envolve diagnosticar/corrigir um problema: leia os arquivos ou execute um comando de verificacao para achar a causa raiz real antes de editar.")
@@ -377,6 +416,103 @@ async def run_agent_stream(
 
     all_tool_records: list[dict[str, Any]] = []
     pre_context_notes: list[str] = []
+    direct_media_done_lines: list[str] = []
+
+    # Automatic Pre-Trigger of predefined Media Models (Image / Video / Audio) for ANY active LLM and ANY prompt_mode
+    if mode != "chat_only":
+        requested_media: list[tuple[str, str]] = []
+        if intent.get("image_gen"):
+            requested_media.append(("image", "generate_image"))
+        if intent.get("video_gen"):
+            requested_media.append(("video", "generate_video"))
+        if intent.get("audio_gen"):
+            requested_media.append(("audio", "generate_audio"))
+
+        if requested_media:
+            # If the user wrote a short reference like "crie uma imagem com base na descricao acima", attach last assistant text
+            media_prompt = clean_user_prompt
+            if len(media_prompt) < 180 and re.search(
+                r"\b(acima|anterior|dessa descricao|da descricao|essa imagem|disso|desse texto|mesmas caracteristicas)\b",
+                media_prompt.lower(),
+            ):
+                prev_msgs = database.get_messages(conversation_id)
+                for pm in reversed(prev_msgs[:-1]):
+                    if pm.get("role") == "assistant" and pm.get("content"):
+                        media_prompt = f"{media_prompt}\n\n{pm['content'][:2200]}"
+                        break
+
+            media_errors: list[str] = []
+            for m_kind, tool_name in requested_media:
+                m_label = {"image": "imagem", "video": "video", "audio": "audio"}[m_kind]
+                resolved_media = media_engine.resolve_media_model(m_kind, cfg)
+                call_id = uuid.uuid4().hex[:8]
+                model_disp = resolved_media["model_id"] if resolved_media else "nenhum"
+                yield sse("status", {"message": f"Acionando modelo predefinido de {m_label} ({model_disp})..."})
+                targs = {"prompt": media_prompt[:600], "model": model_disp}
+                yield sse("tool_start", {"id": call_id, "name": tool_name, "arguments": targs})
+                m_res = await asyncio.to_thread(media_engine.generate_media, m_kind, media_prompt, workspace)
+                m_out = m_res.get("output") if m_res.get("ok") else f"ERRO: {m_res.get('error', 'falha')}"
+                rec: dict[str, Any] = {
+                    "id": call_id,
+                    "name": tool_name,
+                    "arguments": targs,
+                    "ok": bool(m_res.get("ok")),
+                    "output": str(m_out),
+                }
+                if m_res.get("saved_path"):
+                    rec["saved_path"] = m_res["saved_path"]
+                    rec["rel_path"] = m_res.get("rel_path", "")
+                    rec["media_kind"] = m_kind
+                all_tool_records.append(rec)
+                yield sse("tool_result", rec)
+                if m_res.get("ok"):
+                    pre_context_notes.append(str(m_out))
+                    direct_media_done_lines.append(
+                        f"- {m_label.capitalize()} gerado com `{model_disp}`: `{m_res['saved_path']}`"
+                    )
+                else:
+                    media_errors.append(f"- {m_label.capitalize()} (`{model_disp}`): {m_res.get('error', 'falha')}")
+                    pre_context_notes.append(f"Tentativa automatica com modelo de {m_label} retornou: {m_out}")
+
+            # Pure media generation request (no code/file/web work needed): always return real result/diagnostic directly!
+            if not has_code_action and not has_url_or_web:
+                if direct_media_done_lines and not media_errors:
+                    final_text = "Midia gerada pelo modelo predefinido:\n" + "\n".join(direct_media_done_lines)
+                elif direct_media_done_lines and media_errors:
+                    final_text = (
+                        "Midia gerada parcialmente:\n"
+                        + "\n".join(direct_media_done_lines)
+                        + "\n\nFalhas encontradas:\n"
+                        + "\n".join(media_errors)
+                    )
+                else:
+                    final_text = (
+                        "Nao foi possivel gerar a midia com o modelo predefinido atual:\n"
+                        + "\n".join(media_errors)
+                    )
+                yield sse("content_delta", {"delta": final_text})
+                saved = database.add_message(
+                    conversation_id,
+                    "assistant",
+                    content=final_text,
+                    tool_calls=all_tool_records,
+                    metrics={"tokens": 0, "tokens_per_sec": 0.0, "elapsed_sec": 0.0, "model": active_model},
+                )
+                try:
+                    learning_db.record_turn_checkpoint(
+                        conversation_id=conversation_id,
+                        user_prompt=clean_user_prompt,
+                        assistant_response=final_text,
+                        tool_calls=all_tool_records,
+                        workspace=workspace,
+                        model=active_model,
+                        message_id=saved["id"],
+                    )
+                except Exception:
+                    pass
+                yield sse("done", {"message": saved})
+                ACTIVE_RUNS.pop(run_id, None)
+                return
 
     if multi_enabled and ("/equipe" in slash_cmds or "/clonar-design" in slash_cmds or (has_url_or_web and has_code_action)):
         r_model = multi_model._resolve_specialist_model("research", cfg)
@@ -475,8 +611,8 @@ async def run_agent_stream(
             {
                 "role": "user",
                 "content": (
-                    "O Especialista em Pesquisa da equipe ja coletou os dados reais abaixo. "
-                    "Use-os agora para criar/editar todos os arquivos necessarios no disco com `write_file`/`edit_file`:\n\n"
+                    "Resultados ja produzidos pelos modelos especialistas / modelos predefinidos de midia nesta solicitacao. "
+                    "Use estes caminhos e dados reais ao criar/editar os arquivos no disco com `write_file`/`edit_file`:\n\n"
                     + "\n\n".join(pre_context_notes)
                 ),
             }
@@ -696,13 +832,17 @@ async def run_agent_stream(
                         result = await asyncio.to_thread(tools.execute_tool, tname, targs, workspace)
 
                     out_text = result.get("output") if result.get("ok") else f"ERRO: {result.get('error', 'falha')}"
-                    record = {
+                    record: dict[str, Any] = {
                         "id": call_id,
                         "name": tname,
                         "arguments": targs,
                         "ok": bool(result.get("ok")),
                         "output": str(out_text),
                     }
+                    if result.get("saved_path"):
+                        record["saved_path"] = result["saved_path"]
+                        record["rel_path"] = result.get("rel_path", "")
+                        record["media_kind"] = result.get("kind", "")
                     all_tool_records.append(record)
                     hardware.log_ollama_activity(f"[TOOL] {tname} -> {'OK' if record['ok'] else 'ERRO'}")
                     yield sse("tool_result", record)
