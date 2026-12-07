@@ -275,31 +275,93 @@ def tool_delete_path(args: dict[str, Any], workspace: str) -> dict[str, Any]:
         return {"ok": False, "error": f"Erro ao remover {target}: {e}"}
 
 
+def _prepare_powershell_command(cmd: str) -> str:
+    """Normalize common Unix/CMD idioms so Windows PowerShell 5.1 runs them reliably without syntax errors."""
+    s = cmd.strip()
+    # PowerShell 5.1 does not support `&&` chaining; translate top-level ` && ` to `; if ($?) { ... }`
+    if " && " in s and not s.lstrip().startswith(("function ", "if ", "for ", "while ")):
+        parts = [p.strip() for p in s.split(" && ") if p.strip()]
+        if len(parts) > 1:
+            chained = parts[0]
+            for nxt in parts[1:]:
+                chained = f"{chained}; if ($LASTEXITCODE -eq $null -or $LASTEXITCODE -eq 0) {{ {nxt} }}"
+            s = chained
+    # Prepend UTF-8 console setup so accented chars and Python scripts never fail with CP1252 encoding errors
+    preamble = (
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$env:PYTHONIOENCODING = 'utf-8'; "
+    )
+    return preamble + s
+
+
 def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
-    cmd = str(args["command"])
-    cwd = _resolve_path(args.get("cwd", "."), workspace)
-    timeout = min(int(args.get("timeout", 60)), 300)
+    raw_cmd = str(args.get("command", "")).strip()
+    if not raw_cmd:
+        return {"ok": False, "error": "Comando vazio."}
+
+    cwd_arg = str(args.get("cwd", ".") or ".")
+    cwd = _resolve_path(cwd_arg, workspace)
+    if cwd.is_file():
+        cwd = cwd.parent
+    if not cwd.exists():
+        cwd = Path(workspace) if Path(workspace).exists() else Path.home()
+
+    timeout = max(5, min(int(args.get("timeout", 90)), 300))
+    ps_cmd = _prepare_powershell_command(raw_cmd)
+
+    # Ensure working Python (app venv or pyenv 3.11) is reachable on PATH inside subprocesses
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    extra_paths: list[str] = []
+    app_venv_scripts = Path(__file__).resolve().parent.parent.parent / ".venv" / "Scripts"
+    if app_venv_scripts.is_dir():
+        extra_paths.append(str(app_venv_scripts))
+    pyenv_311 = Path.home() / ".pyenv" / "pyenv-win" / "versions" / "3.11.9"
+    if pyenv_311.is_dir():
+        extra_paths.append(str(pyenv_311))
+    if extra_paths:
+        env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
     try:
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-            cwd=str(cwd) if cwd.exists() else workspace,
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            cwd=str(cwd),
+            env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        out = ""
-        if proc.stdout:
-            out += proc.stdout
-        if proc.stderr:
-            out += ("\n[STDERR]\n" if out else "[STDERR]\n") + proc.stderr
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        out = stdout
+        if stderr:
+            out += ("\n[STDERR]\n" if out else "[STDERR]\n") + stderr
+        if proc.returncode != 0:
+            hint = ""
+            low_err = stderr.lower()
+            if "nao e reconhecido" in low_err or "is not recognized" in low_err:
+                hint = "\n[DICA] Comando nao encontrado no PATH. Verifique o executavel ou use caminho absoluto."
+            elif "cannot find path" in low_err or "nao e possivel localizar o caminho" in low_err:
+                hint = f"\n[DICA] Caminho nao encontrado (cwd atual: {cwd}). Liste o diretorio antes."
+            return {
+                "ok": False,
+                "exit_code": proc.returncode,
+                "cwd": str(cwd),
+                "error": _truncate((out or f"Comando falhou com codigo {proc.returncode}") + hint),
+            }
         return {
-            "ok": proc.returncode == 0,
-            "exit_code": proc.returncode,
-            "output": _truncate(out.strip() or f"(comando finalizado com código {proc.returncode})"),
+            "ok": True,
+            "exit_code": 0,
+            "cwd": str(cwd),
+            "output": _truncate(out or "(comando executado com sucesso, sem saida)"),
         }
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"Comando excedeu o tempo limite de {timeout}s."}
+        return {"ok": False, "error": f"Comando excedeu o tempo limite de {timeout}s em {cwd}."}
     except Exception as e:
         return {"ok": False, "error": f"Erro ao executar comando: {e}"}
 

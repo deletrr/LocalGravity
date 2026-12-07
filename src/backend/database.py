@@ -36,6 +36,7 @@ def init_db() -> None:
                 thinking TEXT NOT NULL DEFAULT '',
                 tool_calls TEXT NOT NULL DEFAULT '[]',
                 images TEXT NOT NULL DEFAULT '[]',
+                metrics TEXT NOT NULL DEFAULT '{}',
                 created_at REAL NOT NULL,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
@@ -49,6 +50,10 @@ def init_db() -> None:
             );
             """
         )
+        # Safe migration for existing databases without metrics column
+        cols = [r[1] for r in c.execute("PRAGMA table_info(messages)").fetchall()]
+        if "metrics" not in cols:
+            c.execute("ALTER TABLE messages ADD COLUMN metrics TEXT NOT NULL DEFAULT '{}'")
 
 
 def create_conversation(title: str = "Nova Conversa", model: str = "", workspace: str = "") -> dict[str, Any]:
@@ -100,18 +105,20 @@ def add_message(
     thinking: str = "",
     tool_calls: list[dict[str, Any]] | None = None,
     images: list[str] | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     mid = uuid.uuid4().hex[:12]
     now = time.time()
     tc_json = json.dumps(tool_calls or [], ensure_ascii=False)
     img_json = json.dumps(images or [], ensure_ascii=False)
+    met_json = json.dumps(metrics or {}, ensure_ascii=False)
     with _conn() as c:
         c.execute(
             """
-            INSERT INTO messages (id, conversation_id, role, content, thinking, tool_calls, images, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, conversation_id, role, content, thinking, tool_calls, images, metrics, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (mid, conversation_id, role, content, thinking, tc_json, img_json, now),
+            (mid, conversation_id, role, content, thinking, tc_json, img_json, met_json, now),
         )
         c.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id))
     return {
@@ -122,6 +129,7 @@ def add_message(
         "thinking": thinking,
         "tool_calls": tool_calls or [],
         "images": images or [],
+        "metrics": metrics or {},
         "created_at": now,
     }
 
@@ -143,6 +151,10 @@ def get_messages(conversation_id: str) -> list[dict[str, Any]]:
                 d["images"] = json.loads(d.get("images") or "[]")
             except Exception:
                 d["images"] = []
+            try:
+                d["metrics"] = json.loads(d.get("metrics") or "{}")
+            except Exception:
+                d["metrics"] = {}
             out.append(d)
         return out
 

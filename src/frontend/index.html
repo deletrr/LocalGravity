@@ -131,13 +131,47 @@
           <div id="slashMenu" class="slash-menu hidden"></div>
           <div id="attachmentsBar" class="attachments-bar hidden"></div>
           <div class="composer-box">
-            <textarea id="promptInput" rows="1" placeholder="Digite / para acoes (/editar, /criar, /limpo, /equipe...) ou peca qualquer coisa..."></textarea>
+            <textarea id="promptInput" rows="1" placeholder="Digite seu pedido normalmente (o modelo decide as acoes sozinho) ou digite / para atalhos..."></textarea>
             <div class="composer-actions">
               <div class="composer-left-tools">
                 <input type="file" id="imageFileInput" accept="image/*" multiple hidden />
-                <button id="btnSlashMenu" class="mini-btn" title="Ver acoes / (/editar, /criar, /limpo, /equipe...)">/ Acoes</button>
-                <button id="btnAttachImage" class="mini-btn" title="Anexar imagem para analise visual">Anexar Imagem</button>
-                <button id="btnQuickScreenshot" class="mini-btn" title="Capturar e analisar a tela atual">Capturar Tela</button>
+                <input type="file" id="docFileInput" accept=".pdf,.docx,.xlsx,.xlsm,.csv,.json,.txt,.md,.py,.js,.ts,.tsx,.jsx,.html,.css,.sql,.xml,.yaml,.yml,.log,.ini,.toml,.bat,.ps1,.sh,.c,.cpp,.h,.cs,.java,.go,.rs" multiple hidden />
+                <input type="file" id="audioFileInput" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac" multiple hidden />
+                <input type="file" id="videoFileInput" accept="video/*,.mp4,.webm,.mov,.mkv" hidden />
+
+                <div class="attach-menu-anchor">
+                  <button id="btnAttachMenu" class="mini-btn" title="Anexar arquivos, imagens, audio ou video">+ Anexar</button>
+                  <div id="attachPopover" class="attach-popover hidden">
+                    <div class="attach-menu-title">Anexar ao Prompt</div>
+                    <button id="optAttachFiles" class="attach-opt">
+                      <strong>Arquivos e Documentos</strong>
+                      <span>PDF, Word, Excel, CSV, codigo, texto</span>
+                    </button>
+                    <button id="optAttachImages" class="attach-opt">
+                      <strong>Imagens (Visao)</strong>
+                      <span>PNG, JPG, WebP, GIF, capturas</span>
+                    </button>
+                    <button id="optAttachAudio" class="attach-opt">
+                      <strong>Audio</strong>
+                      <span>MP3, WAV, OGG, M4A, FLAC</span>
+                    </button>
+                    <button id="optAttachVideo" class="attach-opt">
+                      <strong>Video (Quadros-chave)</strong>
+                      <span>MP4, WebM, MOV (extrai frames para visao)</span>
+                    </button>
+                    <button id="optAttachScreenshot" class="attach-opt">
+                      <strong>Capturar Tela Agora</strong>
+                      <span>Screenshot imediato para analise visual</span>
+                    </button>
+                  </div>
+                </div>
+
+                <button id="btnSlashMenu" class="mini-btn" title="Ver acoes / (/editar, /criar, /limpo, /planejar, /corrigir, /descrever...)">/ Acoes</button>
+                <select id="promptModeSelect" class="mini-select" title="Define como o prompt e enviado ao modelo: Padrao (Agente com ferramentas), Descricao Fotografica (analise visual completa de todos os elementos) ou Direto (comportamento original do modelo sem instrucoes extras)">
+                  <option value="standard">Modo: Padrao (Agente)</option>
+                  <option value="photo">Modo: Descricao Fotografica</option>
+                  <option value="raw">Modo: Direto (Original)</option>
+                </select>
                 <span class="hint-text">Enter envia | Shift+Enter nova linha</span>
               </div>
               <div class="composer-right-tools">

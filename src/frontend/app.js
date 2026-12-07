@@ -6,6 +6,7 @@ const state = {
   currentRunId: null,
   editingFilePath: null,
   pendingImages: [], // [{name, b64}]
+  pendingAttachments: [], // [{name, kind, text, size}]
   isStreaming: false,
   pinnedTooltipEl: null,
   openTabs: [], // [{id, type: 'file'|'task', title, path, content, ok}]
@@ -401,13 +402,18 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 const SLASH_ACTIONS = [
-  { cmd: "/editar", desc: "Forca leitura e edicao real dos arquivos no disco (usa especialista coder)" },
-  { cmd: "/criar", desc: "Forca criacao real de arquivos e projetos completos no workspace" },
-  { cmd: "/limpo", desc: "Executa tudo silenciosamente e deixa apenas um resumo breve ao terminar" },
-  { cmd: "/equipe", desc: "Aciona o pipeline Multi-Modelo (Pesquisa + Codigo trabalhando juntos)" },
-  { cmd: "/pesquisar", desc: "Pesquisa na internet com navegador integrado headless e dados reais" },
-  { cmd: "/clonar-design", desc: "Inspeciona pagina de referencia e recria o design fielmente em HTML/CSS/JS" },
-  { cmd: "/tela", desc: "Captura screenshot da tela atual e analisa com o especialista visual" },
+  { cat: "Modo e Controle", cmd: "/limpo", desc: "Executa silenciosamente e deixa apenas um resumo breve ao final" },
+  { cat: "Modo e Controle", cmd: "/equipe", desc: "Pipeline Multi-Modelo cooperativo (Pesquisa + Codigo juntos)" },
+  { cat: "Modo e Controle", cmd: "/planejar", desc: "Analisa o projeto e cria um plano estruturado antes de editar" },
+  { cat: "Modo e Controle", cmd: "/resumir", desc: "Resumo ultra-direto em topicos curtos com os pontos essenciais" },
+  { cat: "Codigo e Arquivos", cmd: "/editar", desc: "Le e edita arquivos existentes diretamente no disco (coder)" },
+  { cat: "Codigo e Arquivos", cmd: "/criar", desc: "Cria arquivos e projetos completos no workspace (coder)" },
+  { cat: "Codigo e Arquivos", cmd: "/corrigir", desc: "Investiga causa raiz de erros/bugs, corrige no arquivo e valida" },
+  { cat: "Codigo e Arquivos", cmd: "/revisar", desc: "Audita codigo apontando bugs reais, gargalos e melhorias" },
+  { cat: "Web e Visao", cmd: "/pesquisar", desc: "Pesquisa real na internet usando navegador integrado headless" },
+  { cat: "Web e Visao", cmd: "/clonar-design", desc: "Inspeciona site de referencia e recria o design em HTML/CSS/JS" },
+  { cat: "Web e Visao", cmd: "/descrever", desc: "Descricao fotografica completa e objetiva de todos os elementos da imagem" },
+  { cat: "Web e Visao", cmd: "/tela", desc: "Captura screenshot da tela atual e analisa com modelo visual" },
 ];
 
 let ollamaLogPaused = false;
@@ -416,21 +422,30 @@ let ollamaLogRefreshing = false;
 function renderSlashMenu(filter = "") {
   const menu = $("slashMenu");
   const q = filter.toLowerCase();
-  const matches = SLASH_ACTIONS.filter((a) => a.cmd.includes(q) || a.desc.toLowerCase().includes(q));
+  const matches = SLASH_ACTIONS.filter(
+    (a) => a.cmd.includes(q) || a.desc.toLowerCase().includes(q) || a.cat.toLowerCase().includes(q)
+  );
   if (!matches.length) {
     menu.classList.add("hidden");
     return;
   }
-  menu.innerHTML = matches
-    .map(
-      (a, idx) => `
-      <div class="slash-item${idx === 0 ? " active" : ""}" data-cmd="${a.cmd}">
+  let lastCat = "";
+  let first = true;
+  const htmlParts = [];
+  matches.forEach((a) => {
+    if (a.cat !== lastCat) {
+      lastCat = a.cat;
+      htmlParts.push(`<div class="slash-cat-header">${escapeHtml(a.cat)}</div>`);
+    }
+    htmlParts.push(`
+      <div class="slash-item${first ? " active" : ""}" data-cmd="${a.cmd}">
         <span class="slash-cmd">${a.cmd}</span>
         <span class="slash-desc">${escapeHtml(a.desc)}</span>
       </div>
-    `
-    )
-    .join("");
+    `);
+    first = false;
+  });
+  menu.innerHTML = htmlParts.join("");
   menu.querySelectorAll(".slash-item").forEach((el) => {
     el.onclick = () => insertSlashCommand(el.dataset.cmd);
   });
@@ -510,6 +525,7 @@ async function loadSettings() {
   $("workspaceLabel").textContent = state.workspace.split(/[\\/]/).pop() || state.workspace;
   $("workspaceLabel").title = state.workspace;
   $("modeSelect").value = cfg.execution_mode || "auto";
+  if ($("promptModeSelect")) $("promptModeSelect").value = cfg.prompt_mode || "standard";
 
   $("cfgOllamaUrl").value = cfg.ollama_url || "http://127.0.0.1:11434";
   $("cfgNumCtx").value = cfg.num_ctx || 16384;
@@ -758,9 +774,42 @@ function copyTextWithFeedback(text, btn, defaultLabel = "Copiar") {
   setTimeout(() => (btn.textContent = defaultLabel), 1200);
 }
 
+function formatMsgTimestamp(tsSeconds) {
+  const d = tsSeconds ? new Date(Number(tsSeconds) * 1000) : new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  return { short: `${hh}:${mm}:${ss}`, full: `${dd}/${mo}/${yyyy} ${hh}:${mm}:${ss}` };
+}
+
 function buildMessageActionsBar(m, lastUserPrompt = "", lastUserMsgId = "") {
   const bar = document.createElement("div");
   bar.className = "msg-actions";
+
+  // Timestamp (+ tokens/s benchmark for assistant) placed on the left side of action/like buttons
+  const tsInfo = formatMsgTimestamp(m.created_at);
+  const metaWrap = document.createElement("span");
+  metaWrap.className = "msg-meta-bench";
+  const tsSpan = document.createElement("span");
+  tsSpan.textContent = tsInfo.short;
+  tsSpan.title = tsInfo.full;
+  metaWrap.appendChild(tsSpan);
+
+  if (m.role === "assistant" && m.metrics && (m.metrics.tokens_per_sec > 0 || m.metrics.elapsed_sec > 0)) {
+    const bench = document.createElement("span");
+    bench.className = "bench-pill";
+    const parts = [];
+    if (m.metrics.tokens_per_sec > 0) parts.push(`${Number(m.metrics.tokens_per_sec).toFixed(1)} tok/s`);
+    if (m.metrics.tokens > 0) parts.push(`${m.metrics.tokens} tok`);
+    if (m.metrics.elapsed_sec > 0) parts.push(`${Number(m.metrics.elapsed_sec).toFixed(1)}s`);
+    bench.textContent = parts.join(" | ");
+    bench.title = `Benchmark da resposta (${m.metrics.model || "LLM local"})`;
+    metaWrap.appendChild(bench);
+  }
+  bar.appendChild(metaWrap);
 
   // Copy button for BOTH user and assistant messages
   const btnCopy = document.createElement("button");
@@ -931,11 +980,11 @@ async function sendMessage() {
   if (state.isStreaming) return;
   const input = $("promptInput");
   const text = input.value.trim();
-  if (!text && !state.pendingImages.length) return;
+  if (!text && !state.pendingImages.length && !state.pendingAttachments.length) return;
 
   const model = $("modelSelect").value;
   if (!model) {
-    alert("Nenhum modelo Ollama selecionado. Clique em Conectar ou verifique o endereco do servidor na aba Hardware e LLM.");
+    alert("Nenhum modelo Ollama selecionado. Clique em Conectar ou verifique o endereco do servidor na aba Hardware.");
     return;
   }
 
@@ -949,12 +998,20 @@ async function sendMessage() {
   }
 
   const images = state.pendingImages.map((i) => i.b64);
+  const attachments = [...state.pendingAttachments];
+  const attSummary = [
+    ...state.pendingImages.map((i) => `[Imagem: ${i.name}]`),
+    ...state.pendingAttachments.map((a) => `[${a.kind.toUpperCase()}: ${a.name}]`),
+  ].join(" ");
+
   state.pendingImages = [];
+  state.pendingAttachments = [];
   renderAttachments();
   input.value = "";
   input.style.height = "auto";
 
-  const userMsgObj = { id: "", role: "user", content: text || "(Imagem anexada)" };
+  const displayText = text ? (attSummary ? `${text}\n\n${attSummary}` : text) : attSummary || "(Anexo enviado)";
+  const userMsgObj = { id: "", role: "user", content: displayText, created_at: Date.now() / 1000 };
   const userRow = appendMessageUI(userMsgObj);
 
   // Live assistant container
@@ -988,11 +1045,17 @@ async function sendMessage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         conversation_id: state.currentConvId,
-        message: text || "Analise a imagem anexada.",
+        message:
+          text ||
+          ($("promptModeSelect")?.value === "photo"
+            ? "Descreva detalhadamente todos os elementos visiveis nesta imagem."
+            : "Analise os arquivos/imagens anexados."),
         model,
         workspace: state.workspace,
         images,
+        attachments,
         execution_mode: $("modeSelect").value,
+        prompt_mode: $("promptModeSelect")?.value || "standard",
       }),
     });
 
@@ -1201,29 +1264,93 @@ async function refreshSkills() {
 
 function renderAttachments() {
   const bar = $("attachmentsBar");
-  if (!state.pendingImages.length) {
+  if (!state.pendingImages.length && !state.pendingAttachments.length) {
     bar.classList.add("hidden");
     bar.innerHTML = "";
     return;
   }
   bar.classList.remove("hidden");
-  bar.innerHTML = state.pendingImages
-    .map(
-      (img, i) => `
+  const imgChips = state.pendingImages.map(
+    (img, i) => `
       <span class="att-chip">
-        <img src="data:image/png;base64,${img.b64}" />
+        <img src="data:image/jpeg;base64,${img.b64}" />
+        <span class="att-badge">IMG</span>
         <span>${escapeHtml(img.name)}</span>
-        <button class="mini-btn" onclick="removeAttachment(${i})">X</button>
+        <button class="mini-btn" onclick="removeImageAttachment(${i})">X</button>
       </span>
     `
-    )
-    .join("");
+  );
+  const fileChips = state.pendingAttachments.map(
+    (att, i) => `
+      <span class="att-chip">
+        <span class="att-badge">${escapeHtml(att.kind || "ARQ")}</span>
+        <span>${escapeHtml(att.name)}</span>
+        <button class="mini-btn" onclick="removeFileAttachment(${i})">X</button>
+      </span>
+    `
+  );
+  bar.innerHTML = [...fileChips, ...imgChips].join("");
 }
 
-window.removeAttachment = function (idx) {
+window.removeImageAttachment = function (idx) {
   state.pendingImages.splice(idx, 1);
   renderAttachments();
 };
+
+window.removeFileAttachment = function (idx) {
+  state.pendingAttachments.splice(idx, 1);
+  renderAttachments();
+};
+
+async function uploadAndExtractFile(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await fetch("/api/attachments/extract", { method: "POST", body: fd });
+  if (!res.ok) throw new Error(await res.text());
+  const data = await res.json();
+  state.pendingAttachments.push({ name: data.name, kind: data.kind || "file", text: data.text || "", size: data.size || 0 });
+  renderAttachments();
+}
+
+async function extractVideoKeyframes(file, maxFrames = 4) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.muted = true;
+    video.preload = "auto";
+    video.src = url;
+    video.onloadedmetadata = async () => {
+      try {
+        const dur = Math.max(video.duration || 1, 0.5);
+        const canvas = document.createElement("canvas");
+        const scale = Math.min(1, 960 / Math.max(video.videoWidth || 960, video.videoHeight || 540));
+        canvas.width = Math.max(160, Math.round((video.videoWidth || 640) * scale));
+        canvas.height = Math.max(90, Math.round((video.videoHeight || 360) * scale));
+        const ctx = canvas.getContext("2d");
+        const frames = [];
+        for (let i = 0; i < maxFrames; i++) {
+          const t = Math.min(dur - 0.1, (dur / (maxFrames + 1)) * (i + 1));
+          await new Promise((resSeek) => {
+            video.onseeked = () => resSeek();
+            video.currentTime = Math.max(0, t);
+          });
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const b64 = canvas.toDataURL("image/jpeg", 0.82).split(",")[1];
+          frames.push({ name: `${file.name} (${t.toFixed(1)}s)`, b64 });
+        }
+        URL.revokeObjectURL(url);
+        resolve(frames);
+      } catch (e) {
+        URL.revokeObjectURL(url);
+        reject(e);
+      }
+    };
+    video.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Nao foi possivel decodificar este video no WebView."));
+    };
+  });
+}
 
 // ---------------------------------------------------------------------------
 // UI Events
@@ -1383,6 +1510,10 @@ function bindEvents() {
     await api("/api/settings", { method: "POST", body: JSON.stringify({ execution_mode: $("modeSelect").value }) });
   };
 
+  $("promptModeSelect").onchange = async () => {
+    await api("/api/settings", { method: "POST", body: JSON.stringify({ prompt_mode: $("promptModeSelect").value }) });
+  };
+
   $("btnNewChat").onclick = createNewChat;
   $("btnSend").onclick = sendMessage;
   $("btnStop").onclick = async () => {
@@ -1439,8 +1570,46 @@ function bindEvents() {
     else $("slashMenu").classList.add("hidden");
   });
 
-  // Image attachments
-  $("btnAttachImage").onclick = () => $("imageFileInput").click();
+  // + Anexar Popover Menu (Files, Images, Audio, Video keyframes, Screenshot)
+  const closeAttachMenu = () => {
+    $("attachPopover")?.classList.add("hidden");
+    $("btnAttachMenu")?.classList.remove("active");
+  };
+  $("btnAttachMenu").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("attachPopover");
+    pop.classList.toggle("hidden");
+    $("btnAttachMenu").classList.toggle("active", !pop.classList.contains("hidden"));
+  };
+  document.addEventListener("click", (e) => {
+    const pop = $("attachPopover");
+    if (pop && !pop.classList.contains("hidden") && !e.target.closest(".attach-menu-anchor")) {
+      closeAttachMenu();
+    }
+  });
+
+  $("optAttachFiles").onclick = () => {
+    closeAttachMenu();
+    $("docFileInput").click();
+  };
+  $("optAttachImages").onclick = () => {
+    closeAttachMenu();
+    $("imageFileInput").click();
+  };
+  $("optAttachAudio").onclick = () => {
+    closeAttachMenu();
+    $("audioFileInput").click();
+  };
+  $("optAttachVideo").onclick = () => {
+    closeAttachMenu();
+    $("videoFileInput").click();
+  };
+  $("optAttachScreenshot").onclick = () => {
+    closeAttachMenu();
+    $("promptInput").value = "/tela Tire um screenshot da minha tela agora e analise o que esta aparecendo.";
+    sendMessage();
+  };
+
   $("imageFileInput").onchange = (e) => {
     Array.from(e.target.files || []).forEach((file) => {
       const reader = new FileReader();
@@ -1454,9 +1623,44 @@ function bindEvents() {
     e.target.value = "";
   };
 
-  $("btnQuickScreenshot").onclick = () => {
-    $("promptInput").value = "Tire um screenshot da minha tela agora e analise o que esta aparecendo.";
-    sendMessage();
+  $("docFileInput").onchange = async (e) => {
+    for (const file of Array.from(e.target.files || [])) {
+      try {
+        await uploadAndExtractFile(file);
+      } catch (err) {
+        alert("Erro ao anexar arquivo: " + err.message);
+      }
+    }
+    e.target.value = "";
+  };
+
+  $("audioFileInput").onchange = async (e) => {
+    for (const file of Array.from(e.target.files || [])) {
+      try {
+        await uploadAndExtractFile(file);
+      } catch (err) {
+        alert("Erro ao anexar audio: " + err.message);
+      }
+    }
+    e.target.value = "";
+  };
+
+  $("videoFileInput").onchange = async (e) => {
+    const file = (e.target.files || [])[0];
+    if (file) {
+      try {
+        $("statusBar").classList.remove("hidden");
+        $("statusText").textContent = `Extraindo quadros-chave de ${file.name}...`;
+        const frames = await extractVideoKeyframes(file, 4);
+        frames.forEach((f) => state.pendingImages.push(f));
+        renderAttachments();
+      } catch (err) {
+        alert("Erro ao extrair quadros do video: " + err.message);
+      } finally {
+        if (!state.isStreaming) $("statusBar").classList.add("hidden");
+      }
+    }
+    e.target.value = "";
   };
 
   // File explorer buttons

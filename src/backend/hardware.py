@@ -385,6 +385,92 @@ def list_ollama_models(url: str | None = None) -> list[dict[str, Any]]:
         return []
 
 
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE_TS = 0.0
+_MODELS_CACHE_DATA: list[dict[str, Any]] = []
+
+
+def get_model_size_gb(model_name: str, url: str | None = None) -> float:
+    """Return cached model size in GB (fast lookup for dynamic inference tuning)."""
+    global _MODELS_CACHE_TS, _MODELS_CACHE_DATA
+    now = time.time()
+    with _MODELS_CACHE_LOCK:
+        stale = (now - _MODELS_CACHE_TS) > 45.0 or not _MODELS_CACHE_DATA
+    if stale:
+        fresh = list_ollama_models(url)
+        if fresh:
+            with _MODELS_CACHE_LOCK:
+                _MODELS_CACHE_DATA = fresh
+                _MODELS_CACHE_TS = now
+    norm = model_name.strip().lower()
+    with _MODELS_CACHE_LOCK:
+        for m in _MODELS_CACHE_DATA:
+            mname = str(m.get("name") or "").strip().lower()
+            if mname == norm or mname == f"{norm}:latest" or f"{mname}:latest" == norm:
+                return float(m.get("size_gb") or 0.0)
+    return 0.0
+
+
+def compute_optimal_options(
+    model_name: str,
+    cfg: dict[str, Any],
+    precise: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Dynamically tune num_ctx, num_batch, num_thread and sampling for small, medium, heavy, and ultra-heavy models."""
+    snap = get_hardware_snapshot()
+    total_vram = float(snap.get("total_vram_gb") or 0.0)
+    if total_vram <= 0.0 and not snap.get("gpus"):
+        snap = get_hardware_snapshot(force=True)
+        total_vram = float(snap.get("total_vram_gb") or 0.0)
+    phys_cores = int(snap.get("cpu_cores_physical") or 4)
+    model_gb = get_model_size_gb(model_name, cfg.get("ollama_url"))
+
+    cfg_ctx = int(cfg.get("num_ctx", 16384))
+    cfg_temp = float(cfg.get("temperature", 0.3))
+    cfg_thread = int(cfg.get("num_thread", phys_cores))
+    raw_num_gpu = int(cfg.get("num_gpu", -1))
+
+    is_ultra_heavy = total_vram > 0 and model_gb > (total_vram * 1.5)
+    is_heavy = total_vram > 0 and model_gb > (total_vram * 0.78)
+    is_small = model_gb > 0 and model_gb <= 6.5
+
+    if is_ultra_heavy:
+        # Ultra-heavy hybrid GPU+RAM model (e.g. 50B+ / 34GB on 16GB VRAM): lean KV cache + 256 batch to avoid RAM thrash
+        num_ctx = min(cfg_ctx, 8192)
+        num_batch = 256
+        profile = f"ultra-pesado ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
+    elif is_heavy:
+        # Heavy hybrid GPU+RAM model (e.g. 24B-32B on 16GB VRAM): keep KV lean so max layers stay in VRAM
+        num_ctx = min(cfg_ctx, 8192)
+        num_batch = 512
+        profile = f"pesado ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
+    elif is_small:
+        # Fast compact model (<=6.5GB): full context + aggressive batch prefill on GPU
+        num_ctx = cfg_ctx
+        num_batch = 1536
+        profile = f"leve ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
+    else:
+        # Medium model fitting 100% in multi-GPU VRAM (7B-14B)
+        num_ctx = cfg_ctx
+        num_batch = 1024
+        profile = f"padrao ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
+
+    temp = min(cfg_temp, 0.2) if precise else cfg_temp
+    options: dict[str, Any] = {
+        "temperature": temp,
+        "top_p": 0.85 if precise else 0.9,
+        "top_k": 40,
+        "repeat_penalty": 1.05,
+        "num_ctx": num_ctx,
+        "num_batch": num_batch,
+        "num_thread": max(2, cfg_thread),
+    }
+    if 0 <= raw_num_gpu < 999:
+        options["num_gpu"] = raw_num_gpu
+
+    return options, profile
+
+
 def list_running_models(url: str | None = None) -> list[dict[str, Any]]:
     base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
     try:

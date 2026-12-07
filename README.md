@@ -15,14 +15,14 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 ### Hardware Recomendado
 - **Minimo**: CPU 4 nucleos, 8 GB de RAM (modelos 3B a 7B).
 - **Recomendado**: CPU 8+ nucleos, 16 a 32 GB de RAM e GPU dedicada com 8 GB ou mais de VRAM (modelos 9B a 14B).
-- **Multi-GPU**: suporta sistemas com multiplas GPUs (por exemplo, 2x NVIDIA GTX 1070 = 16 GB VRAM total), aproveitando `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=2` e `OLLAMA_NUM_PARALLEL=2`.
+- **Multi-GPU**: suporta sistemas com multiplas GPUs (por exemplo, 2x NVIDIA GTX 1070 = 16 GB VRAM total), usando `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_SCHED_SPREAD=1`, `LLAMA_ARG_FIT_TARGET=1280,256`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1` e perfilamento dinamico para modelos compactos (3B-14B) e pesados (20B-32B+).
 
 ---
 
 ## 2. Instalacao e Como Executar
 
 ### Opcao A - Usando o Release Compilado (Mais Rapido)
-1. Baixe o arquivo `LocalGravity-v1.0.3-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
+1. Baixe o arquivo `LocalGravity-v1.0.4-win64.zip` (versao mais recente) na pagina de **Releases** deste repositorio.
 2. Extraia o conteudo em uma pasta de sua preferencia (ex: `C:\Users\SeuUsuario\Desktop\LocalGravity`).
 3. Certifique-se de ter o **Ollama** instalado e ao menos um modelo baixado, por exemplo:
    ```powershell
@@ -65,9 +65,9 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
   - **Arquivos**: explorador de pastas do workspace com abertura direta no editor.
   - **Skills**: lista de skills em `skills/` com ativacao/desativacao individual, edicao e criacao de novas skills.
 - **Area Central (Chat Agencial)**:
-  - Streaming em tempo real, blocos de codigo com botao **Copiar**, cards colapsaveis de ferramentas executadas com argumentos/saidas/diffs, anexo de imagens para modelos visuais e captura rapida de tela.
-  - **Acoes por Mensagem**: botao **Copiar** (nas mensagens do usuario e do modelo), **Resetar Prompt / Repetir** (para refazer em caso de erro) e **Curtir / Nao Curtir** (com nota opcional de ajuste).
-  - **Raciocinio Silencioso**: o modelo mantem o raciocinio interno completo para planejar e editar arquivos, mas oculta o monologo longo durante a digitacao e entrega apenas a resposta direta e objetiva.
+  - Streaming em tempo real, blocos de codigo com botao **Copiar**, cards colapsaveis de ferramentas executadas com argumentos/saidas/diffs e menu **`+ Anexar`** multimodal completo: **Arquivos / Documentos** (PDF, Word `.docx`, Excel `.xlsx`, CSV, JSON, Markdown e codigo), **Imagens** (PNG, JPG, WebP), **Audio** (MP3, WAV, OGG, M4A, FLAC), **Video** (extracao automatica de quadros-chave para modelos visuais) e **Capturar Tela**.
+  - **Acoes por Mensagem e Benchmark**: horario/timestamp em cada resposta, medidor ao vivo de **tokens por segundo (`tok/s`)** com contagem de tokens gerados, botao **Copiar**, **Resetar Prompt / Repetir** e **Curtir / Nao Curtir** (com nota opcional de ajuste).
+  - **Raciocinio Silencioso e Alta Precisao**: calibracao automatica de temperatura/amostragem para tarefas tecnicas, compactacao inteligente de historico longo e verificacao real dos dados antes de responder.
 - **Painel Direito (4 Abas)**:
   - **Editor**: visualizacao e edicao direta de arquivos de codigo, texto ou skills.
   - **Terminal**: console PowerShell integrado rodando no workspace ativo.
@@ -76,17 +76,27 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
 
 ---
 
-## 4. Acoes "/" (Slash Commands)
+## 4. Acoes "/" (Slash Commands) e Deteccao Autonoma
 
-Digite `/` no campo de mensagem (ou clique em **`/ Acoes`**) para abrir o menu interativo. Voce pode combinar comandos (ex: `/limpo /editar ...`):
+O LocalGravity analisa automaticamente o seu prompt e decide sozinho quais ferramentas, especialistas e modo de precisao acionar — sem exigir comandos manuais. Quando quiser forcar um fluxo especifico, digite `/` no campo de mensagem (ou clique em **`/ Acoes`**) para abrir o menu categorizado (voce pode combinar comandos, ex: `/limpo /corrigir ...`):
 
-- `/editar`: forca leitura e edicao real dos arquivos existentes no disco (roteia automaticamente para o especialista `coder` quando Multi-Modelo esta ativo).
-- `/criar`: forca criacao real de arquivos e projetos completos no workspace.
-- `/limpo`: executa todas as ferramentas silenciosamente sem texto intermediario e deixa no chat apenas um resumo breve ao concluir.
+**Modo e Controle**
+- `/limpo`: executa todas as ferramentas silenciosamente sem texto intermediario e entrega apenas o resumo final.
+- `/planejar`: analisa o projeto e cria um plano tecnico detalhado antes de alterar arquivos.
 - `/equipe`: aciona o pipeline cooperativo Multi-Modelo (Pesquisa + Codigo trabalhando juntos).
+
+**Codigo e Arquivos**
+- `/editar`: forca leitura e edicao real dos arquivos existentes no disco (roteia para `coder` no modo Multi-Modelo).
+- `/criar`: forca criacao real de arquivos e projetos completos no workspace.
+- `/revisar`: faz auditoria tecnica de bugs, seguranca, desempenho e qualidade do codigo.
+- `/corrigir`: diagnostica erros com testes/comandos reais e aplica a correcao diretamente nos arquivos.
+
+**Web e Visao**
 - `/pesquisar`: forca pesquisa web real usando o navegador integrado headless.
 - `/clonar-design`: inspeciona uma pagina de referencia e recria o design fielmente em HTML, CSS e JS.
 - `/tela`: captura screenshot da tela atual e aciona o especialista visual.
+- `/descrever`: descricao fotografica tecnica e objetiva de todos os elementos visiveis na imagem.
+- `/resumir`: gera um resumo objetivo e estruturado de arquivos anexados, textos ou paginas.
 
 ---
 
@@ -101,16 +111,18 @@ Quando voce pede tarefas que combinam pesquisa/clonagem web com criacao/edicao d
 
 ---
 
-## 6. Banco SQLite de Aprendizado (`data/learning.db`)
+## 6. Banco SQLite de Aprendizado e Memoria Compacta (`data/learning.db`)
 
-Todas as avaliacoes feitas nos botoes **Curtir** e **Nao Curtir** (junto com notas opcionais de ajuste) e licoes registradas ficam gravadas em `data/learning.db`. O agente consulta esse banco automaticamente a cada turno para manter padroes aprovados e evitar erros ja corrigidos por voce.
+O arquivo `data/learning.db` armazena duas camadas de memoria persistente:
+- **Avaliacoes e Licoes (`feedback`, `lessons`)**: todas as avaliacoes feitas nos botoes **Curtir** e **Nao Curtir** (com notas opcionais) e licoes registradas sao consultadas automaticamente a cada turno para manter padroes aprovados e evitar erros recorrentes.
+- **Checkpoints Compactados por Conversa (`conversation_checkpoints`, `conversation_turn_digests`)**: cada turno da conversa e sintetizado (objetivo inicial, arquivos tocados, acoes executadas e ultimo ponto concluido) e salvo com compressao `zlib` nivel 9 (`BLOB`), ocupando o minimo possivel de espaco em disco. Em conversas longas (>4 mensagens), o agente envia ao modelo apenas o checkpoint compacto + a janela curta das ultimas 3 mensagens, aliviando o contexto/VRAM e permitindo continuar o trabalho exatamente do ultimo ponto sem reler todo o historico. Ao usar **Resetar Prompt** ou excluir uma conversa, o checkpoint e reconstruido ou limpo automaticamente.
 
 ---
 
 ## 7. Ferramentas Integradas (28 Ferramentas)
 
 - **Arquivos e Documentos**: `list_directory`, `read_file` (texto, codigo, PDF, Word `.docx`, Excel `.xlsx`, imagens), `write_file`, `edit_file` (com diff unificado), `search_files` (texto/regex), `find_files` (glob), `move_or_copy`, `delete_path`.
-- **Controle do Sistema Operacional (Windows)**: `run_command` (PowerShell), `get_system_info`, `list_processes`, `kill_process`, `open_app_or_url`, `clipboard_get`, `clipboard_set`, `take_screenshot`, `gui_action` (mouse e teclado via PyAutoGUI).
+- **Controle do Sistema Operacional (Windows)**: `run_command` (PowerShell blindado com UTF-8 automatico, traducao de `&&` para PowerShell 5.1, resolucao automatica de `cwd`, injecao de Python/venv no `PATH` e diagnostico de erros), `get_system_info`, `list_processes`, `kill_process`, `open_app_or_url`, `clipboard_get`, `clipboard_set`, `take_screenshot`, `gui_action` (mouse e teclado via PyAutoGUI).
 - **Internet e Navegador Integrado Headless**: `web_search` (cascata multi-motor: DuckDuckGo HTML, Bing HTML, DDGS-Bing e Google News RSS), `browser_open` (Playwright + Microsoft Edge headless invisivel que executa JavaScript, interage com a pagina e extrai tabelas em Markdown + DOM), `browser_search_and_read`, `fetch_webpage` (com fallback automatico para headless), `download_file`.
 - **Multi-Modelo, Skills e Aprendizado**: `delegate_to_specialist`, `list_skills`, `read_skill`, `create_skill`, `save_memory`, `search_memory`, `query_learning`, `record_lesson`.
 
@@ -141,8 +153,8 @@ Todas as avaliacoes feitas nos botoes **Curtir** e **Nao Curtir** (junto com not
 Todos os campos possuem balao de ajuda `(?)` interativo na interface:
 - **Endereco / IP do Servidor Ollama**: padrao `http://127.0.0.1:11434` (sempre inicia na maquina local; aceita IP externo ou LAN clicando em **Conectar / Testar**).
 - **Contexto (`num_ctx`)**: limite de tokens na memoria da conversa atual.
-- **Camadas GPU (`num_gpu`)**: camadas enviadas para a VRAM (`999` = 100% em GPU; `0` = somente CPU).
-- **Threads CPU (`num_thread`)**: quantidade de threads do processador usadas.
+- **Camadas GPU (`num_gpu`)**: camadas enviadas para a VRAM (`-1` = Auto / recomendado para GPU-first e modelos pesados sem OOM; `999` = forca 100% em GPU; `0` = somente CPU).
+- **Threads CPU (`num_thread`)**: quantidade de threads do processador usadas (padrao otimizado para manter CPU responsiva e priorizar as GPUs).
 - **Temperatura**: nivel de criatividade (`0.1` a `0.3` mais tecnico/preciso; `0.7+` mais criativo).
 - **Passos Agente (`max_steps`)**: maximo de acoes consecutivas automaticas por turno.
 - **KV Cache (VRAM)**: compressao do contexto na VRAM (`q8_0`, `q4_0` ou `f16`).
@@ -158,7 +170,7 @@ LocalGravity/
 |-- LocalGravity.lnk       Atalho desktop (executa via pythonw.exe sem console)
 |-- README.md              Documentacao completa
 |-- requirements.txt       Dependencias Python
-|-- skills/                14 skills locais em formato SKILL.md
+|-- skills/                15 skills locais em formato SKILL.md
 |-- src/
 |   |-- main.py            Entrada de 2 processos (UI pywebview + Backend isolado)
 |   |-- backend/           FastAPI, agente ReAct, 28 ferramentas, Playwright, Multi-Modelo, SQLite

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import uuid
 from typing import Any, AsyncGenerator
 
@@ -100,7 +101,27 @@ SLASH_COMMANDS = {
     "/equipe",
     "/clonar-design",
     "/tela",
+    "/planejar",
+    "/revisar",
+    "/corrigir",
+    "/resumir",
+    "/descrever",
 }
+
+
+def _build_photo_system_prompt() -> str:
+    return (
+        "Voce e um assistente especializado em analise fotografica, catalogacao editorial, metadados IPTC e descricao visual objetiva.\n"
+        "Responda no idioma do usuario (geralmente Portugues do Brasil), sem emojis, com linguagem tecnica, precisa, neutra e profissional.\n"
+        "Ao receber uma imagem ou documento fotografico, descreva de forma completa e minuciosa TODOS os elementos visiveis no enquadramento:\n"
+        "1. **Visao Geral da Cena**: ambiente, local, atmosfera e estilo fotografico (estudio, documental, retrato, nu artistico, editorial, paisagem, etc.).\n"
+        "2. **Sujeito(s) e Elementos Principais**: pessoas, figuras ou objetos em foco, posicionamento, postura, expressao, direcao do olhar, proporcoes e vestuario ou ausencia de vestuario (descritos de forma objetiva, artistica e profissional para catalogacao fotografica).\n"
+        "3. **Composicao e Enquadramento**: tipo de plano (geral, medio, americano, close-up, detalhe), angulo de camera, linhas guia, simetria, profundidade de campo e ponto focal.\n"
+        "4. **Iluminacao, Cor e Textura**: direcao e qualidade da luz (dura, difusa, contra-luz, natural, estudio), sombras, contraste, temperatura de cor, paleta dominante, texturas de pele/tecidos/superficies e reflexos.\n"
+        "5. **Plano de Fundo e Objetos Secundarios**: todos os detalhes de fundo, moveis, aderecos, arquitetura ou elementos naturais visiveis.\n"
+        "6. **Alt-Text e Palavras-chave (Catalogacao)**: uma legenda objetiva de 1 a 2 frases e uma lista curta de tags tecnicas para busca em acervo.\n"
+        "Descreva apenas o que esta realmente visivel na imagem ou no documento anexado, sem omitir elementos importantes e sem inventar detalhes."
+    )
 
 
 def _parse_slash_commands(text: str) -> tuple[set[str], str]:
@@ -118,38 +139,103 @@ def _parse_slash_commands(text: str) -> tuple[set[str], str]:
     return cmds, remaining or text.strip()
 
 
-def _build_slash_directives(cmds: set[str]) -> str:
+def _analyze_prompt_intent(prompt: str, slash_cmds: set[str] | list[str], has_images: bool, has_attachments: bool) -> dict[str, bool]:
+    """Autonomously infer what the user needs even when no '/' command was typed."""
+    slash_cmds = set(slash_cmds or ())
+    low = prompt.lower()
+    wants_web = bool(
+        {"/pesquisar", "/clonar-design"} & slash_cmds
+        or re.search(
+            r"https?://|\b(pesquis\w*|busque|buscar|procure|internet|noticia|hoje|atualizad\w*|preco|cotacao|tabela|placar|documentacao|clonar design|copiar design)\b",
+            low,
+        )
+    )
+    wants_code_change = bool(
+        {"/editar", "/criar", "/corrigir", "/clonar-design"} & slash_cmds
+        or re.search(
+            r"\b(crie|criar|edite|editar|altere|alterar|atualize|atualizar|adicione|adicionar|remova|remover|corrija|corrigir|refatore|refatorar|construa|gere|implemente|modifique)\b",
+            low,
+        )
+    )
+    wants_debug = bool(
+        "/corrigir" in slash_cmds
+        or re.search(r"\b(erro|bug|falha|nao funciona|travando|exception|traceback|corrig\w*|debug|consert\w*)\b", low)
+    )
+    wants_review = bool(
+        "/revisar" in slash_cmds
+        or re.search(r"\b(revise|revisar|audite|analise o codigo|melhore|otimize)\b", low)
+    )
+    wants_plan = bool(
+        "/planejar" in slash_cmds
+        or re.search(r"\b(planeje|plano|arquitetura|etapas|passo a passo)\b", low)
+    )
+    wants_os = bool(
+        re.search(r"\b(processo|memoria|ram|cpu|gpu|disco|windows|powershell|pasta|terminal|abrir programa|encerrar|instale|baixe)\b", low)
+    )
+    wants_vision = bool(has_images or "/tela" in slash_cmds or re.search(r"\b(screenshot|minha tela|imagem anexada|video anexado|foto)\b", low))
+    is_technical = wants_web or wants_code_change or wants_debug or wants_review or wants_os or has_attachments
+    return {
+        "web": wants_web,
+        "code_change": wants_code_change,
+        "debug": wants_debug,
+        "review": wants_review,
+        "plan": wants_plan,
+        "os": wants_os,
+        "vision": wants_vision,
+        "technical": is_technical,
+    }
+
+
+def _build_slash_directives(cmds: set[str], intent: dict[str, bool]) -> str:
+    lines: list[str] = []
+    if cmds:
+        lines.append("## Diretivas Obrigatorias das Acoes '/' Solicitadas pelo Usuario:")
+        if "/editar" in cmds:
+            lines.append("- ACAO /editar: Leia os arquivos com `read_file` e aplique as edicoes diretamente no disco com `edit_file`/`write_file`. Nao responda apenas com sugestoes.")
+        if "/criar" in cmds:
+            lines.append("- ACAO /criar: Crie todos os arquivos e pastas diretamente no disco com `write_file` (e `download_file` para assets). Nao cole arquivos inteiros no chat.")
+        if "/limpo" in cmds:
+            lines.append("- ACAO /limpo: Execute todas as ferramentas silenciosamente sem texto intermediario. Ao concluir, responda em NO MAXIMO 2 a 3 linhas breves com o que foi feito.")
+        if "/pesquisar" in cmds:
+            lines.append("- ACAO /pesquisar: Use obrigatoriamente `browser_search_and_read` ou `browser_open` para obter dados reais da internet antes de responder.")
+        if "/clonar-design" in cmds:
+            lines.append("- ACAO /clonar-design: Use `browser_open` na pagina de referencia para extrair paleta, tipografia, grid e estrutura, e recrie os arquivos HTML/CSS/JS no disco.")
+        if "/tela" in cmds:
+            lines.append("- ACAO /tela: Capture um screenshot agora com `take_screenshot` e analise o que esta visivel.")
+        if "/equipe" in cmds:
+            lines.append("- ACAO /equipe: Trabalhe em conjunto com os especialistas (`research`, `coder`, `vision`) usando `delegate_to_specialist`.")
+        if "/planejar" in cmds:
+            lines.append("- ACAO /planejar: Primeiro inspecione o workspace (`list_directory`/`read_file`), depois apresente um plano claro, objetivo e numerado antes de alterar arquivos.")
+        if "/revisar" in cmds:
+            lines.append("- ACAO /revisar: Leia os arquivos relevantes, aponte bugs reais, gargalos e melhorias concretas citando arquivo e linha.")
+        if "/corrigir" in cmds:
+            lines.append("- ACAO /corrigir: Reproduza ou inspecione o erro real (lendo logs/codigo), corrija diretamente no arquivo com `edit_file` e valide executando o teste/comando.")
+        if "/resumir" in cmds:
+            lines.append("- ACAO /resumir: Entregue um resumo ultra-objetivo em topicos curtos destacando apenas fatos essenciais e conclusoes.")
+        if "/descrever" in cmds:
+            lines.append("- ACAO /descrever: Faca uma descricao fotografica e visual completa, tecnica e objetiva de todos os elementos visiveis na imagem ou documento anexado.")
+
+    # Autonomous decision directives when user did not explicitly type a slash command
+    auto_hints: list[str] = []
     if not cmds:
-        return ""
-    lines = ["## Diretivas Obrigatorias das Acoes '/' Solicitadas pelo Usuario:"]
-    if "/editar" in cmds:
-        lines.append(
-            "- ACAO /editar ATIVA: Voce DEVE ler os arquivos existentes com `read_file` e aplicar as alteracoes diretamente no disco com `edit_file` ou `write_file`. Nao responda apenas com sugestoes de codigo."
-        )
-    if "/criar" in cmds:
-        lines.append(
-            "- ACAO /criar ATIVA: Voce DEVE criar todos os arquivos e pastas necessarios diretamente no disco usando `write_file` (e `download_file` para assets se aplicavel). Nao cole o codigo completo no chat."
-        )
-    if "/limpo" in cmds:
-        lines.append(
-            "- ACAO /limpo ATIVA: Execute todas as ferramentas silenciosamente sem texto intermediario. Ao finalizar TUDO, responda com NO MAXIMO 2 a 3 linhas breves e diretas informando apenas o que foi feito e os arquivos afetados."
-        )
-    if "/pesquisar" in cmds:
-        lines.append(
-            "- ACAO /pesquisar ATIVA: Use obrigatoriamente `browser_search_and_read` ou `browser_open` para coletar dados reais da internet antes de responder."
-        )
-    if "/clonar-design" in cmds:
-        lines.append(
-            "- ACAO /clonar-design ATIVA: Leia a skill `page-design-cloner` ou use `browser_open` na pagina de referencia para extrair paleta, tipografia, grid e estrutura, e recrie os arquivos HTML/CSS/JS diretamente no disco."
-        )
-    if "/tela" in cmds:
-        lines.append(
-            "- ACAO /tela ATIVA: Capture um screenshot agora com `take_screenshot` e descreva/resolva o que esta visivel."
-        )
-    if "/equipe" in cmds:
-        lines.append(
-            "- ACAO /equipe ATIVA: Trabalhe em conjunto com os especialistas (`research`, `coder`, `vision`) usando `delegate_to_specialist` para dividir pesquisa, implementacao de arquivos e revisao."
-        )
+        if intent["code_change"]:
+            auto_hints.append("O pedido envolve criar/alterar arquivos: inspecione o workspace se necessario, aplique as alteracoes diretamente no disco com `edit_file`/`write_file` e verifique o resultado.")
+        if intent["debug"]:
+            auto_hints.append("O pedido envolve diagnosticar/corrigir um problema: leia os arquivos ou execute um comando de verificacao para achar a causa raiz real antes de editar.")
+        if intent["web"]:
+            auto_hints.append("O pedido exige informacoes externas/atualizadas: use `browser_search_and_read` ou `browser_open` e responda apenas com dados reais verificados.")
+        if intent["os"]:
+            auto_hints.append("Use as ferramentas de sistema (`run_command`, `get_system_info`, `list_processes`) para obter dados reais da maquina.")
+        if auto_hints:
+            lines.append("## Analise Autonoma da Intencao (decida e execute sem precisar de comando '/'):")
+            lines.extend(f"- {h}" for h in auto_hints)
+
+    lines.append(
+        "## Padrao de Precisao:\n"
+        "- Baseie toda afirmacao em arquivos lidos, saidas de comandos ou paginas abertas — nunca adivinhe caminhos, versoes ou dados.\n"
+        "- Se uma ferramenta retornar erro, leia o motivo, ajuste os parametros e tente uma abordagem alternativa limpa.\n"
+        "- Seja claro, exato, direto e sem emojis."
+    )
     return "\n".join(lines)
 
 
@@ -161,9 +247,10 @@ def _extract_think_tags(text: str) -> tuple[str, str]:
 
 
 def _try_parse_text_tool_calls(text: str) -> list[dict[str, Any]]:
-    """Fallback parser for models that emit JSON tool calls inside markdown blocks."""
+    """Fallback parser for models that emit JSON tool calls inside markdown blocks or <tool_call> tags."""
     calls: list[dict[str, Any]] = []
     blocks = re.findall(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    blocks += re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, flags=re.DOTALL)
     for b in blocks:
         try:
             obj = json.loads(b)
@@ -182,11 +269,16 @@ async def run_agent_stream(
     model: str,
     workspace: str,
     images_b64: list[str] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
     execution_mode: str | None = None,
+    prompt_mode: str | None = None,
 ) -> AsyncGenerator[str, None]:
     cfg = load_config()
     ollama_url = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
     mode = execution_mode or cfg.get("execution_mode", "auto")
+    p_mode = (prompt_mode or cfg.get("prompt_mode") or "standard").strip().lower()
+    if p_mode not in ("standard", "photo", "raw"):
+        p_mode = "standard"
     max_steps = int(cfg.get("max_steps", 20))
 
     run_id = uuid.uuid4().hex[:10]
@@ -227,40 +319,45 @@ async def run_agent_stream(
     else:
         database.update_conversation(conversation_id, model=model, workspace=workspace)
 
-    # Parse slash commands (/editar, /criar, /limpo, /pesquisar, /equipe, /clonar-design, /tela)
+    # Parse slash commands + autonomous intent analysis (so user doesn't need to remember '/' actions)
     slash_cmds, clean_user_prompt = _parse_slash_commands(user_message)
+    if "/descrever" in slash_cmds and p_mode == "standard":
+        p_mode = "photo"
+    intent = _analyze_prompt_intent(clean_user_prompt, slash_cmds, bool(images_b64), bool(attachments))
     clean_mode = "/limpo" in slash_cmds
-    multi_enabled = bool(cfg.get("multi_model_enabled", True)) and mode != "chat_only"
+    direct_visual_or_raw = p_mode in ("photo", "raw")
+    multi_enabled = bool(cfg.get("multi_model_enabled", True)) and mode != "chat_only" and not direct_visual_or_raw
+    if direct_visual_or_raw:
+        max_steps = 1
 
     # Auto-route to the best specialist model when Multi-Model is enabled
     active_model = model
     if multi_enabled:
-        if images_b64 or "/tela" in slash_cmds:
+        if intent["vision"]:
             v_model = multi_model._resolve_specialist_model("vision", cfg)
             if v_model and v_model != active_model:
                 active_model = v_model
                 yield sse("status", {"message": f"Roteando para especialista visual ({active_model})..."})
-        elif "/editar" in slash_cmds or "/criar" in slash_cmds:
+        elif intent["code_change"] and not intent["web"]:
             c_model = multi_model._resolve_specialist_model("coder", cfg)
             if c_model and c_model != active_model:
                 active_model = c_model
                 yield sse("status", {"message": f"Roteando para especialista em codigo ({active_model})..."})
-        elif "/pesquisar" in slash_cmds:
+        elif intent["web"] and not intent["code_change"]:
             r_model = multi_model._resolve_specialist_model("research", cfg)
             if r_model and r_model != active_model:
                 active_model = r_model
                 yield sse("status", {"message": f"Roteando para especialista em pesquisa ({active_model})..."})
 
+    # Dynamic performance tuning for small, medium and heavy models (e.g. 9B vs 14B vs 26B+)
+    options, perf_profile = hardware.compute_optimal_options(active_model, cfg, precise=(intent["technical"] or p_mode == "photo"))
     hardware.log_ollama_activity(
-        f"[TURNO] Modelo={active_model} | Modo={mode} | Acoes={sorted(slash_cmds) or 'padrao'} | Multi={multi_enabled}"
+        f"[TURNO] Modelo={active_model} | ModoPrompt={p_mode} | Perfil={perf_profile} | Preciso={intent['technical'] or p_mode == 'photo'} | Acoes={sorted(slash_cmds) or 'auto'}"
     )
 
     # Cooperative Multi-Model Pipeline when /equipe or /clonar-design or research+code combo is requested
-    has_url_or_web = bool(re.search(r"https?://|\b(pesquis|busque|site|clon|tabela|copie o design|copiar design)\b", clean_user_prompt.lower()))
-    has_code_action = bool(
-        {"/editar", "/criar", "/clonar-design", "/equipe"} & slash_cmds
-        or re.search(r"\b(crie|criar|edite|editar|atualize|construa|gere|site|pagina|html|css|dashboard|projeto)\b", clean_user_prompt.lower())
-    )
+    has_url_or_web = intent["web"]
+    has_code_action = intent["code_change"] or bool({"/equipe", "/clonar-design"} & slash_cmds)
 
     all_tool_records: list[dict[str, Any]] = []
     pre_context_notes: list[str] = []
@@ -287,17 +384,75 @@ async def run_agent_stream(
         # Hand off to Coder specialist as active model for the actual file creation/editing phase
         if has_code_action and c_model:
             active_model = c_model
+            options, perf_profile = hardware.compute_optimal_options(active_model, cfg, precise=True)
             yield sse("status", {"message": f"Equipe Multi-Modelo [2/2]: Especialista Codigo ({c_model}) aplicando no workspace..."})
 
-    # Build message history for Ollama
-    extra_prompt = "\n\n".join(filter(None, [cfg.get("system_prompt_extra", ""), _build_slash_directives(slash_cmds)]))
-    sys_prompt = _build_system_prompt(workspace, mode, extra_prompt, cfg=cfg)
-    ollama_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    for m in database.get_messages(conversation_id)[-24:]:
-        msg: dict[str, Any] = {"role": m["role"], "content": m["content"]}
-        if m.get("images"):
+    # Build message history using ultra-compact SQLite checkpoint (learning.db) to relieve VRAM/KV cache
+    full_history = database.get_messages(conversation_id)
+    cp_block = ""
+    if len(full_history) > 4:
+        cp_block = learning_db.build_conversation_context_block(conversation_id)
+        if not cp_block:
+            # Backfill compact checkpoint once for legacy conversations
+            learning_db.rebuild_checkpoint_from_messages(
+                conversation_id,
+                full_history[:-1],
+                workspace=workspace,
+                model=active_model,
+            )
+            cp_block = learning_db.build_conversation_context_block(conversation_id)
+
+    ollama_messages: list[dict[str, Any]] = []
+    if p_mode == "photo":
+        sys_txt = _build_photo_system_prompt()
+        if cp_block:
+            sys_txt = sys_txt + "\n\n" + cp_block
+        ollama_messages.append({"role": "system", "content": sys_txt})
+    elif p_mode == "standard":
+        extra_prompt = "\n\n".join(
+            filter(None, [cfg.get("system_prompt_extra", ""), cp_block, _build_slash_directives(slash_cmds, intent)])
+        )
+        sys_prompt = _build_system_prompt(workspace, mode, extra_prompt, cfg=cfg)
+        ollama_messages.append({"role": "system", "content": sys_prompt})
+    elif cp_block:
+        # Raw mode: no LocalGravity rules, only a minimal resume parameter when conversation is long
+        ollama_messages.append({"role": "user", "content": cp_block})
+
+    if cp_block and len(full_history) > 4:
+        # Only send the last 3 messages (prev user + prev assistant + current user) since older turns are in checkpoint
+        history = full_history[-3:]
+        hardware.log_ollama_activity(
+            f"[CONTEXTO] Checkpoint SQLite ativo ({len(full_history) - 1} msgs anteriores -> janela {len(history)} msgs)"
+        )
+    else:
+        history = full_history[-4:]
+
+    for idx, m in enumerate(history):
+        content_txt = m["content"]
+        # Keep previous turn concise while preserving current user prompt in full
+        if idx < len(history) - 1 and len(content_txt) > 2200:
+            content_txt = content_txt[:2000] + "\n... [mensagem anterior compactada]"
+        msg: dict[str, Any] = {"role": m["role"], "content": content_txt}
+        if m.get("images") and idx >= len(history) - 2:
             msg["images"] = m["images"]
         ollama_messages.append(msg)
+
+    # Inject attached documents / code / audio extracted text into current turn context
+    if attachments:
+        att_blocks = []
+        for att in attachments:
+            aname = att.get("name", "anexo")
+            akind = att.get("kind", "file")
+            atext = str(att.get("text", "")).strip()
+            if atext:
+                att_blocks.append(f"### Anexo ({akind}): {aname}\n{atext[:36000]}")
+        if att_blocks:
+            ollama_messages.append(
+                {
+                    "role": "user",
+                    "content": "Conteudo dos arquivos anexados pelo usuario para esta solicitacao:\n\n" + "\n\n".join(att_blocks),
+                }
+            )
 
     if pre_context_notes:
         ollama_messages.append(
@@ -311,20 +466,11 @@ async def run_agent_stream(
             }
         )
 
-    options: dict[str, Any] = {
-        "temperature": float(cfg.get("temperature", 0.3)),
-        "num_ctx": int(cfg.get("num_ctx", 16384)),
-        "num_batch": 1024,
-        "num_thread": int(cfg.get("num_thread", 8)),
-    }
-    raw_num_gpu = int(cfg.get("num_gpu", -1))
-    # Only pass explicit num_gpu when user sets a manual layer count (0..998).
-    # -1 (Auto) or 999 lets Ollama auto-split across all GPUs + system RAM for heavy models (e.g. 26B+).
-    if 0 <= raw_num_gpu < 999:
-        options["num_gpu"] = raw_num_gpu
-
     final_assistant_text = ""
     final_thinking_text = ""
+    turn_started = time.perf_counter()
+    total_eval_tokens = 0
+    total_eval_ns = 0
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
@@ -340,7 +486,7 @@ async def run_agent_stream(
                     "keep_alive": cfg.get("keep_alive", "15m"),
                     "options": options,
                 }
-                if mode != "chat_only":
+                if mode != "chat_only" and not direct_visual_or_raw:
                     if cfg.get("multi_model_enabled", True):
                         payload["tools"] = tools.OLLAMA_TOOL_SCHEMAS
                     else:
@@ -406,6 +552,9 @@ async def run_agent_stream(
                                         vis = _filter_visible(msg_c["content"])
                                         if vis and not clean_mode:
                                             yield sse("content_delta", {"delta": vis})
+                                    if chunk.get("done") and chunk.get("eval_count") and chunk.get("eval_duration"):
+                                        total_eval_tokens += int(chunk["eval_count"])
+                                        total_eval_ns += int(chunk["eval_duration"])
                         else:
                             yield sse("error", {"message": f"Erro do Ollama ({resp.status_code}): {err_body}"})
                             break
@@ -427,6 +576,8 @@ async def run_agent_stream(
                             if msg_c.get("tool_calls"):
                                 step_tool_calls.extend(msg_c["tool_calls"])
                             if chunk.get("done") and chunk.get("eval_count") and chunk.get("eval_duration"):
+                                total_eval_tokens += int(chunk["eval_count"])
+                                total_eval_ns += int(chunk["eval_duration"])
                                 tps = chunk["eval_count"] / max(chunk["eval_duration"] / 1e9, 0.001)
                                 hardware.log_ollama_activity(
                                     f"[OLLAMA] {active_model} passo {step}: {chunk['eval_count']} tokens ({tps:.1f} tok/s)"
@@ -557,13 +708,39 @@ async def run_agent_stream(
                             }
                         )
 
+        elapsed_sec = round(time.perf_counter() - turn_started, 1)
+        avg_tps = round(total_eval_tokens / (total_eval_ns / 1e9), 1) if total_eval_tokens > 0 and total_eval_ns > 0 else 0.0
+        msg_metrics = {
+            "tokens": total_eval_tokens,
+            "tokens_per_sec": avg_tps,
+            "elapsed_sec": elapsed_sec,
+            "model": active_model,
+        }
         saved = database.add_message(
             conversation_id,
             "assistant",
-            content=final_assistant_text or "(Tarefa concluída.)",
+            content=final_assistant_text or "(Tarefa concluida.)",
             thinking=final_thinking_text,
             tool_calls=all_tool_records,
+            metrics=msg_metrics,
         )
+        try:
+            cp_info = learning_db.record_turn_checkpoint(
+                conversation_id=conversation_id,
+                user_prompt=clean_user_prompt,
+                assistant_response=final_assistant_text or "(Tarefa concluida.)",
+                tool_calls=all_tool_records,
+                workspace=workspace,
+                model=active_model,
+                message_id=saved["id"],
+            )
+            if cp_info.get("ok"):
+                hardware.log_ollama_activity(
+                    f"[CONTEXTO] Checkpoint atualizado (turno {cp_info['turn_count']}, "
+                    f"{cp_info['compressed_bytes']}B comprimidos de {cp_info['raw_bytes']}B)"
+                )
+        except Exception:
+            pass
         yield sse("done", {"message": saved})
     except Exception as e:
         yield sse("error", {"message": f"Erro interno no agente: {e}"})

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -74,7 +74,9 @@ class ChatReq(BaseModel):
     model: str
     workspace: str
     images: list[str] = []
+    attachments: list[dict[str, Any]] = []
     execution_mode: str | None = None
+    prompt_mode: str | None = None
 
 
 class ApprovalReq(BaseModel):
@@ -295,7 +297,22 @@ def get_conv_messages(cid: str) -> list[dict[str, Any]]:
 
 @app.post("/api/conversations/{cid}/rewind")
 def rewind_conv(cid: str, req: RewindReq) -> dict[str, Any]:
-    return database.rewind_from_message(cid, req.message_id, include_target=req.include_target)
+    res = database.rewind_from_message(cid, req.message_id, include_target=req.include_target)
+    if res.get("ok"):
+        conv = database.get_conversation(cid) or {}
+        learning_db.rebuild_checkpoint_from_messages(
+            cid,
+            database.get_messages(cid),
+            workspace=str(conv.get("workspace") or ""),
+            model=str(conv.get("model") or ""),
+        )
+    return res
+
+
+@app.get("/api/conversations/{cid}/checkpoint")
+def get_conv_checkpoint(cid: str) -> dict[str, Any]:
+    cp = learning_db.get_conversation_checkpoint(cid)
+    return {"ok": bool(cp), "checkpoint": cp}
 
 
 @app.post("/api/feedback")
@@ -320,7 +337,76 @@ def learning_stats() -> dict[str, int]:
 @app.delete("/api/conversations/{cid}")
 def del_conv(cid: str) -> dict[str, Any]:
     database.delete_conversation(cid)
+    learning_db.delete_conversation_checkpoint(cid)
     return {"ok": True}
+
+
+@app.post("/api/attachments/extract")
+async def extract_attachment(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Extract text/content from uploaded files (PDF, DOCX, XLSX, CSV, code, text, audio metadata) for LLM context."""
+    import io
+
+    raw = await file.read()
+    fname = file.filename or "arquivo"
+    ext = Path(fname).suffix.lower()
+    size = len(raw)
+
+    try:
+        if ext == ".pdf":
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw))
+            pages = [f"--- Pagina {i} ---\n{p.extract_text() or ''}" for i, p in enumerate(reader.pages[:80], 1)]
+            text = "\n\n".join(pages)
+            return {"ok": True, "name": fname, "kind": "file", "size": size, "text": text[:48000]}
+
+        if ext == ".docx":
+            from docx import Document
+
+            doc = Document(io.BytesIO(raw))
+            parts = [p.text for p in doc.paragraphs if p.text.strip()]
+            for table in doc.tables[:40]:
+                for row in table.rows:
+                    parts.append(" | ".join(cell.text.strip() for cell in row.cells))
+            return {"ok": True, "name": fname, "kind": "file", "size": size, "text": "\n".join(parts)[:48000]}
+
+        if ext in (".xlsx", ".xlsm"):
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+            out = []
+            for sh in wb.sheetnames[:12]:
+                ws = wb[sh]
+                out.append(f"=== Planilha: {sh} ===")
+                for idx, row in enumerate(ws.iter_rows(values_only=True)):
+                    if idx >= 400:
+                        out.append("... [limite 400 linhas]")
+                        break
+                    out.append("\t".join("" if v is None else str(v) for v in row))
+            return {"ok": True, "name": fname, "kind": "file", "size": size, "text": "\n".join(out)[:48000]}
+
+        if ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac"):
+            # Save uploaded audio to data/uploads so tools/scripts can also process it
+            from .config import DATA_DIR
+
+            up_dir = DATA_DIR / "uploads"
+            up_dir.mkdir(parents=True, exist_ok=True)
+            dst = up_dir / fname
+            dst.write_bytes(raw)
+            return {
+                "ok": True,
+                "name": fname,
+                "kind": "audio",
+                "size": size,
+                "saved_path": str(dst),
+                "text": f"[Arquivo de audio anexado: {fname} ({round(size/1024,1)} KB) salvo em {dst}]",
+            }
+
+        # Default: text / code / csv / json / xml / md / log
+        text = raw.decode("utf-8", errors="replace")
+        return {"ok": True, "name": fname, "kind": "file", "size": size, "text": text[:48000]}
+    except Exception as e:
+        raise HTTPException(400, f"Erro ao processar anexo {fname}: {e}")
 
 
 @app.post("/api/chat/stream")
@@ -332,7 +418,9 @@ async def chat_stream(req: ChatReq):
             model=req.model,
             workspace=req.workspace,
             images_b64=req.images,
+            attachments=req.attachments,
             execution_mode=req.execution_mode,
+            prompt_mode=req.prompt_mode,
         ),
         media_type="text/event-stream",
     )

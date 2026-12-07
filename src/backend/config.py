@@ -50,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_model": "",
     "workspace": str(Path.home() / "Desktop"),
     "execution_mode": "auto",  # "auto" | "confirm" | "chat_only"
+    "prompt_mode": "standard",  # "standard" | "photo" | "raw"
     "max_steps": 20,
     "temperature": 0.3,
     "num_ctx": 16384,
