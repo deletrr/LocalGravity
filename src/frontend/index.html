@@ -280,11 +280,25 @@
           </div>
 
           <div class="hw-section">
-            <h4>Servidor da LLM (Local ou Externo)</h4>
+            <div class="label-row" style="margin-bottom:8px;">
+              <h4 style="margin-bottom:0;">Servidores da LLM (Local + Redes em Paralelo)</h4>
+              <span id="clusterStatusBadge" class="mm-status-badge on">1 servidor</span>
+            </div>
+
+            <label class="field-label" style="margin-bottom:8px;">
+              <span class="label-row">
+                <span style="display:flex;align-items:center;gap:6px;">
+                  <input id="cfgClusterParallel" type="checkbox" style="width:auto;" checked />
+                  <span>Usar servidores conectados em paralelo</span>
+                </span>
+                <span class="help-tip" tabindex="0" data-tip="Quando houver 2 ou mais servidores online (ex: este PC + servidor na rede local ou VPN), o LocalGravity soma as especificacoes disponiveis e distribui subtarefas, especialistas e requisicoes automaticamente em paralelo entre as maquinas.">?</span>
+              </span>
+            </label>
+
             <label class="field-label">
               <span class="label-row">
-                <span>Endereco / IP do Servidor Ollama</span>
-                <span class="help-tip" tabindex="0" data-tip="Define onde o servidor Ollama esta rodando. Por padrao usa http://127.0.0.1:11434 (esta maquina). Voce pode informar um IP da rede local (ex: 192.168.1.50:11434) ou um endereco externo para usar LLMs em outro computador.">?</span>
+                <span>Rota Principal (Local ou Remota)</span>
+                <span class="help-tip" tabindex="0" data-tip="Define a rota principal do Ollama (padrao http://127.0.0.1:11434). Abaixo voce pode adicionar quantas redes/servidores extras quiser para trabalhar em conjunto.">?</span>
               </span>
               <input id="cfgOllamaUrl" type="text" placeholder="http://127.0.0.1:11434" />
             </label>
@@ -294,6 +308,52 @@
               <button id="btnStopOllamaHw" class="mini-btn unload-btn" title="Encerra todos os processos locais do Ollama">Fechar Ollama</button>
             </div>
             <div id="urlStatusMsg" class="muted-label" style="margin-top:6px;"></div>
+
+            <div class="cluster-servers-header">
+              <span class="muted-label">Rotas / Servidores Conectados</span>
+              <button id="btnToggleAddServer" class="mini-btn accent" type="button">+ Adicionar Servidor</button>
+            </div>
+            <div id="clusterServersList" class="cluster-servers-list"></div>
+
+            <div id="addServerBox" class="add-server-box hidden">
+              <div class="add-server-title" id="addServerTitle">Adicionar Servidor / Rede Ollama</div>
+              <input id="srvEditId" type="hidden" value="" />
+              <div class="form-grid">
+                <label class="field-label">
+                  <span>Nome do Servidor</span>
+                  <input id="srvNameInput" type="text" placeholder="ex: Servidor Lab" />
+                </label>
+                <label class="field-label">
+                  <span>IP / Endereco de Rede</span>
+                  <input id="srvUrlInput" type="text" placeholder="192.168.1.50:11434" />
+                </label>
+                <label class="field-label">
+                  <span class="label-row">
+                    <span>VRAM (GB)</span>
+                    <span class="help-tip" tabindex="0" data-tip="Opcional. Se o servidor remoto tambem rodar LocalGravity, a VRAM, GPUs, RAM e CPU sao detectadas ao vivo automaticamente. Caso rode apenas Ollama puro, informe aqui para somar na telemetria do cluster.">?</span>
+                  </span>
+                  <input id="srvVramInput" type="number" step="0.5" min="0" max="1024" placeholder="ex: 24" />
+                </label>
+                <label class="field-label">
+                  <span>Qtd. GPUs</span>
+                  <input id="srvGpuCountInput" type="number" min="0" max="32" placeholder="ex: 2" />
+                </label>
+                <label class="field-label">
+                  <span>RAM (GB)</span>
+                  <input id="srvRamInput" type="number" step="1" min="0" max="4096" placeholder="ex: 64" />
+                </label>
+                <label class="field-label">
+                  <span>Threads CPU</span>
+                  <input id="srvCpuThreadsInput" type="number" min="0" max="512" placeholder="ex: 16" />
+                </label>
+              </div>
+              <div class="btn-row" style="margin-top:8px;">
+                <button id="btnTestNewServer" class="mini-btn" type="button" style="flex:1;">Testar Rota</button>
+                <button id="btnSaveNewServer" class="mini-btn accent" type="button" style="flex:1;">Salvar Servidor</button>
+                <button id="btnCancelNewServer" class="mini-btn" type="button">Cancelar</button>
+              </div>
+              <div id="srvFormStatus" class="muted-label" style="margin-top:6px;"></div>
+            </div>
           </div>
 
           <div class="hw-section">

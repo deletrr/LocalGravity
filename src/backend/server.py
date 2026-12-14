@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, behavior_engine, database, debug_log, hardware, learning_db, multi_model, skills_manager, tools
+from . import agent, behavior_engine, cluster, database, debug_log, hardware, learning_db, multi_model, skills_manager, tools
 from .config import get_frontend_dir, load_config, save_config
 
 app = FastAPI(title="LocalGravity API")
@@ -150,35 +150,113 @@ class RewindReq(BaseModel):
     include_target: bool = True
 
 
+class ServerUpsertReq(BaseModel):
+    id: str = ""
+    name: str = ""
+    url: str
+    enabled: bool = True
+    specs: dict[str, Any] = {}
+
+
+class ServerTestReq(BaseModel):
+    url: str
+
+
+class ClusterParallelReq(BaseModel):
+    enabled: bool
+
+
 # ---------------------------------------------------------------------------
-# Health, Hardware & Ollama
+# Health, Hardware, Cluster Servers & Ollama
 # ---------------------------------------------------------------------------
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "ollama_running": hardware.is_ollama_running()}
+    snap = hardware.get_hardware_snapshot()
+    return {"ok": True, "ollama_running": bool(snap.get("ollama_running"))}
 
 
 @app.get("/api/hardware")
-def get_hw() -> dict[str, Any]:
-    return hardware.get_hardware_snapshot()
+def get_hw(local_only: bool = False) -> dict[str, Any]:
+    return hardware.get_hardware_snapshot(local_only=local_only)
+
+
+@app.get("/api/servers")
+async def get_servers() -> dict[str, Any]:
+    local_hw = await asyncio.to_thread(hardware.get_hardware_snapshot, False, True)
+    return await asyncio.to_thread(cluster.get_cluster_snapshot, None, local_hw, True)
+
+
+@app.post("/api/servers")
+async def upsert_server(req: ServerUpsertReq) -> dict[str, Any]:
+    try:
+        saved_srv, _ = cluster.add_or_update_server(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    snap = await asyncio.to_thread(hardware.get_hardware_snapshot, True, False)
+    c_snap = snap.get("cluster") or await asyncio.to_thread(cluster.get_cluster_snapshot, None, snap, True)
+    probed = next((s for s in c_snap.get("servers", []) if s["id"] == saved_srv["id"]), saved_srv)
+    return {"ok": True, "server": probed, "cluster": c_snap}
+
+
+@app.post("/api/servers/test")
+async def test_server(req: ServerTestReq) -> dict[str, Any]:
+    url = cluster.normalize_server_url(req.url)
+    local_hw = await asyncio.to_thread(hardware.get_hardware_snapshot, False, True)
+    res = await asyncio.to_thread(
+        cluster.probe_server,
+        {"id": "test", "name": url, "url": url, "enabled": True, "is_local": cluster.is_local_url(url), "specs": {}},
+        local_hw,
+    )
+    return {"ok": bool(res.get("online")), "server": res}
+
+
+@app.post("/api/servers/parallel")
+async def set_cluster_parallel(req: ClusterParallelReq) -> dict[str, Any]:
+    cfg = save_config({"cluster_parallel_enabled": bool(req.enabled)})
+    cluster.invalidate_cluster_cache()
+    snap = await asyncio.to_thread(hardware.get_hardware_snapshot, True, False)
+    plan = await asyncio.to_thread(multi_model.compute_multi_model_plan, cfg)
+    return {"ok": True, "parallel_enabled": bool(req.enabled), "cluster": snap.get("cluster"), "plan": plan}
+
+
+@app.delete("/api/servers/{server_id}")
+async def delete_server(server_id: str) -> dict[str, Any]:
+    try:
+        cluster.remove_server(server_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    snap = await asyncio.to_thread(hardware.get_hardware_snapshot, True, False)
+    return {"ok": True, "cluster": snap.get("cluster")}
 
 
 @app.post("/api/ollama/start")
 async def start_ollama() -> dict[str, Any]:
-    return await asyncio.to_thread(hardware.start_ollama_optimized)
+    res = await asyncio.to_thread(hardware.start_ollama_optimized)
+    cluster.invalidate_cluster_cache()
+    return res
 
 
 @app.post("/api/ollama/stop")
 async def stop_ollama() -> dict[str, Any]:
-    return await asyncio.to_thread(hardware.stop_local_ollama)
+    res = await asyncio.to_thread(hardware.stop_local_ollama)
+    cluster.invalidate_cluster_cache()
+    return res
 
 
 @app.get("/api/models")
-def get_models() -> dict[str, Any]:
-    running = hardware.is_ollama_running()
-    models = hardware.list_ollama_models() if running else []
-    return {"ollama_running": running, "models": models}
+async def get_models() -> dict[str, Any]:
+    c_snap = await asyncio.to_thread(cluster.get_cluster_snapshot, None, None, True)
+    models = c_snap.get("all_models") or []
+    running = bool(c_snap.get("online_servers", 0) > 0)
+    if not running:
+        running = hardware.is_ollama_running()
+        models = hardware.list_ollama_models() if running else []
+    return {
+        "ollama_running": running,
+        "models": models,
+        "online_servers": c_snap.get("online_servers", 0),
+    }
 
 
 @app.post("/api/models/unload")
@@ -298,7 +376,20 @@ def get_settings() -> dict[str, Any]:
 
 @app.post("/api/settings")
 def update_settings(updates: dict[str, Any]) -> dict[str, Any]:
-    return save_config(updates)
+    cfg = save_config(updates)
+    if "ollama_url" in updates or "ollama_servers" in updates or "cluster_parallel_enabled" in updates:
+        if "ollama_url" in updates and "ollama_servers" not in updates:
+            # Keep primary server route synchronized with ollama_url
+            servers = cluster.get_configured_servers(cfg)
+            new_u = cluster.normalize_server_url(str(updates["ollama_url"]))
+            if servers:
+                servers[0]["url"] = new_u
+                servers[0]["is_local"] = cluster.is_local_url(new_u)
+                if servers[0]["is_local"]:
+                    servers[0]["name"] = "Local (Este PC)"
+                cfg = cluster.save_servers_list(servers)
+        cluster.invalidate_cluster_cache()
+    return cfg
 
 
 @app.get("/api/multi-model/plan")

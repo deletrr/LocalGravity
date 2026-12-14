@@ -275,9 +275,44 @@ def tool_delete_path(args: dict[str, Any], workspace: str) -> dict[str, Any]:
         return {"ok": False, "error": f"Erro ao remover {target}: {e}"}
 
 
+_BLOCKED_IE_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\biexplore(?:\.exe)?\b", "iexplore.exe"),
+    (r"internetexplorer\.application", "COM InternetExplorer.Application"),
+    (r"\binternet\s+explorer\b", "Internet Explorer"),
+    (r"\bmicrosoft\.htmlfile\b", "COM Microsoft.HTMLFile"),
+    (r"(?:-com|-comobject)\s+['\"]?(?:htmlfile|shdocvw|internetexplorer|mshtml|object)['\"]?", "COM legado/inexistente do IE"),
+    (r"\bmshta(?:\.exe)?\b", "mshta.exe (engine legado do IE)"),
+    (r"\bshdocvw\b", "SHDocVw (Internet Explorer)"),
+)
+
+
+def _check_blocked_command(raw_cmd: str) -> str | None:
+    """Block legacy Internet Explorer / broken COM invocations and return a clear corrective error."""
+    low = raw_cmd.lower()
+    for pat, label in _BLOCKED_IE_PATTERNS:
+        if re.search(pat, low, re.IGNORECASE):
+            return (
+                f"BLOQUEADO: O uso de {label} (antigo Internet Explorer / COM legado) e totalmente proibido no LocalGravity. "
+                "Alternativas validas: use `browser_open`/`browser_search_and_read` para web, `read_file`/`write_file` para HTML/arquivos, "
+                "Python para processamento de texto/arquivos, ou `msedge --headless --disable-gpu --print-to-pdf=\"saida.pdf\" \"arquivo.html\"` para gerar PDF."
+            )
+    return None
+
+
 def _prepare_powershell_command(cmd: str) -> str:
-    """Normalize common Unix/CMD idioms so Windows PowerShell 5.1 runs them reliably without syntax errors."""
+    """Normalize common Unix/CMD/LLM idioms so Windows PowerShell 5.1 runs reliably without syntax errors or IE engine."""
     s = cmd.strip()
+    # Fix common LLM PowerShell parameter typos (--erroraction -> -ErrorAction, silentycontinue -> SilentlyContinue)
+    s = re.sub(r"--erroraction\b", "-ErrorAction", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bsilentycontinue\b", "SilentlyContinue", s, flags=re.IGNORECASE)
+    # Prevent PowerShell 5.1 Invoke-WebRequest / iwr from loading the legacy Internet Explorer DOM engine
+    if re.search(r"\b(?:Invoke-WebRequest|iwr)\b", s, re.IGNORECASE) and not re.search(r"-UseBasicParsing\b", s, re.IGNORECASE):
+        s = re.sub(r"\b(Invoke-WebRequest|iwr)\b", r"\1 -UseBasicParsing", s, flags=re.IGNORECASE)
+    # Make bare `mkdir <path>` idempotent in PowerShell so it never fails if directory already exists
+    m_mkdir = re.match(r'^mkdir\s+(?:-p\s+)?("[^"]+"|\'[^\']+\'|\S+)\s*$', s, flags=re.IGNORECASE)
+    if m_mkdir:
+        target_dir = m_mkdir.group(1)
+        s = f"New-Item -ItemType Directory -Force -Path {target_dir} | Out-Null"
     # PowerShell 5.1 does not support `&&` chaining; translate top-level ` && ` to `; if ($?) { ... }`
     if " && " in s and not s.lstrip().startswith(("function ", "if ", "for ", "while ")):
         parts = [p.strip() for p in s.split(" && ") if p.strip()]
@@ -301,6 +336,10 @@ def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
     if not raw_cmd:
         return {"ok": False, "error": "Comando vazio."}
 
+    blocked_msg = _check_blocked_command(raw_cmd)
+    if blocked_msg:
+        return {"ok": False, "error": blocked_msg}
+
     cwd_arg = str(args.get("cwd", ".") or ".")
     cwd = _resolve_path(cwd_arg, workspace)
     if cwd.is_file():
@@ -311,7 +350,7 @@ def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
     timeout = max(5, min(int(args.get("timeout", 90)), 300))
     ps_cmd = _prepare_powershell_command(raw_cmd)
 
-    # Ensure working Python (app venv or pyenv 3.11) is reachable on PATH inside subprocesses
+    # Ensure working Python (app venv or pyenv 3.11) and modern browsers (Edge/Chrome) are reachable on PATH
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     extra_paths: list[str] = []
@@ -321,6 +360,14 @@ def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
     pyenv_311 = Path.home() / ".pyenv" / "pyenv-win" / "versions" / "3.11.9"
     if pyenv_311.is_dir():
         extra_paths.append(str(pyenv_311))
+    for browser_dir in (
+        Path(r"C:\Program Files (x86)\Microsoft\Edge\Application"),
+        Path(r"C:\Program Files\Microsoft\Edge\Application"),
+        Path(r"C:\Program Files\Google\Chrome\Application"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application"),
+    ):
+        if browser_dir.is_dir():
+            extra_paths.append(str(browser_dir))
     if extra_paths:
         env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
 
@@ -341,16 +388,41 @@ def tool_run_command(args: dict[str, Any], workspace: str) -> dict[str, Any]:
         out = stdout
         if stderr:
             out += ("\n[STDERR]\n" if out else "[STDERR]\n") + stderr
-        if proc.returncode != 0:
+
+        low_err = stderr.lower()
+        ps_runtime_err = bool(
+            stderr
+            and any(
+                k in low_err
+                for k in (
+                    "categoryinfo",
+                    "fullyqualifiederrorid",
+                    "regdb_e_classnotreg",
+                    "hresult:",
+                    "is not recognized",
+                    "nao e reconhecido",
+                    "não é reconhecido",
+                    "cannot find path",
+                    "nao e possivel localizar",
+                    "não é possível localizar",
+                    "não pode encontrar o arquivo",
+                    "nao pode encontrar o arquivo",
+                    "commandnotfoundexception",
+                )
+            )
+        )
+
+        if proc.returncode != 0 or ps_runtime_err:
             hint = ""
-            low_err = stderr.lower()
-            if "nao e reconhecido" in low_err or "is not recognized" in low_err:
-                hint = "\n[DICA] Comando nao encontrado no PATH. Verifique o executavel ou use caminho absoluto."
-            elif "cannot find path" in low_err or "nao e possivel localizar o caminho" in low_err:
-                hint = f"\n[DICA] Caminho nao encontrado (cwd atual: {cwd}). Liste o diretorio antes."
+            if any(k in low_err for k in ("nao e reconhecido", "não é reconhecido", "is not recognized", "commandnotfoundexception")):
+                hint = "\n[DICA] Comando ou executavel inexistente no PATH. Verifique antes com `Get-Command <nome> -ErrorAction SilentlyContinue` ou use Python / `msedge`."
+            elif any(k in low_err for k in ("não pode encontrar o arquivo", "nao pode encontrar o arquivo", "cannot find path", "nao e possivel localizar", "não é possível localizar")):
+                hint = f"\n[DICA] Arquivo ou executavel nao encontrado (cwd atual: {cwd}). Verifique o caminho exato ou use `msedge` em vez de `chrome.exe` se o Chrome nao estiver instalado."
+            elif "regdb_e_classnotreg" in low_err or "hresult:" in low_err:
+                hint = "\n[DICA] Objeto COM invalido ou indisponivel neste Windows. Nao use objetos COM legados; use ferramentas nativas ou Python."
             return {
                 "ok": False,
-                "exit_code": proc.returncode,
+                "exit_code": proc.returncode if proc.returncode != 0 else 1,
                 "cwd": str(cwd),
                 "error": _truncate((out or f"Comando falhou com codigo {proc.returncode}") + hint),
             }
@@ -423,11 +495,17 @@ def tool_kill_process(args: dict[str, Any], workspace: str) -> dict[str, Any]:
 
 
 def tool_open_app_or_url(args: dict[str, Any], workspace: str) -> dict[str, Any]:
-    target = str(args["target"])
+    target = str(args["target"]).strip()
+    low = target.lower()
+    if any(k in low for k in ("iexplore", "internet explorer", "mshta")):
+        return {
+            "ok": False,
+            "error": "BLOQUEADO: O antigo Internet Explorer / mshta e proibido no LocalGravity. Use `browser_open` ou abra a URL no navegador moderno padrao.",
+        }
     try:
         if target.startswith(("http://", "https://")):
             webbrowser.open(target)
-            return {"ok": True, "output": f"URL aberta no navegador padrão: {target}"}
+            return {"ok": True, "output": f"URL aberta no navegador padrao: {target}"}
         os.startfile(target)  # type: ignore[attr-defined]
         return {"ok": True, "output": f"Aberto com sucesso: {target}"}
     except Exception as e:
@@ -881,6 +959,32 @@ def tool_list_behaviors(args: dict[str, Any], workspace: str) -> dict[str, Any]:
     return {"ok": True, "output": "\n".join(lines)}
 
 
+def tool_create_pdf(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    from . import pdf_engine
+
+    out_raw = str(args.get("output_path") or args.get("path") or "documento.pdf").strip()
+    out_path = _resolve_path(out_raw, workspace)
+    src_raw = str(args.get("source_file") or "").strip()
+    src_path = _resolve_path(src_raw, workspace) if src_raw else None
+    md_text = str(args.get("markdown") or args.get("content") or "")
+    html_text = str(args.get("html") or "")
+
+    return pdf_engine.create_pdf_document(
+        output_path=out_path,
+        markdown_text=md_text,
+        html_text=html_text,
+        source_file=src_path,
+        title=str(args.get("title") or ""),
+        subtitle=str(args.get("subtitle") or ""),
+        author=str(args.get("author") or ""),
+        theme=str(args.get("theme") or "modern"),
+        page_size=str(args.get("page_size") or "A4"),
+        orientation=str(args.get("orientation") or "portrait"),
+        margin_mm=int(args.get("margin_mm") or 18),
+        base_dir=Path(workspace),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tool registry & Ollama JSON Schemas
 # ---------------------------------------------------------------------------
@@ -890,6 +994,7 @@ TOOL_HANDLERS = {
     "read_file": tool_read_file,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
+    "create_pdf": tool_create_pdf,
     "search_files": tool_search_files,
     "find_files": tool_find_files,
     "move_or_copy": tool_move_or_copy,
@@ -981,6 +1086,23 @@ OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
         ["path", "old_text", "new_text"],
     ),
     _schema(
+        "create_pdf",
+        "Cria um arquivo PDF profissional e bem diagramado diretamente a partir de Markdown estruturado, HTML/CSS ou convertendo um arquivo .md/.html existente (suporta capas, titulos, subtitulos, tabelas, listas, blocos de codigo, imagens locais, quebras de pagina e 4 temas visuais). Use SEMPRE esta ferramenta para criar PDFs em vez de gambiarras no PowerShell.",
+        {
+            "output_path": {"type": "string", "description": "Caminho do arquivo PDF de saida (ex: relatorio.pdf ou C:\\Users\\...\\historia.pdf)."},
+            "markdown": {"type": "string", "description": "Conteudo estruturado em Markdown (titulos #, ##, tabelas, listas, citacoes, codigo, <div class='page-break'></div>)."},
+            "html": {"type": "string", "description": "Opcional: HTML/CSS customizado em vez de Markdown para layouts sob medida (curriculos, faturas, livros ilustrados)."},
+            "source_file": {"type": "string", "description": "Opcional: caminho de um arquivo .md ou .html ja existente no disco para converter diretamente em PDF."},
+            "title": {"type": "string", "description": "Titulo principal exibido no cabecalho/capa do PDF."},
+            "subtitle": {"type": "string", "description": "Subtitulo opcional abaixo do titulo."},
+            "author": {"type": "string", "description": "Autor ou metadado opcional (ex: data/departamento)."},
+            "theme": {"type": "string", "enum": ["modern", "corporate", "editorial", "minimal"], "description": "Tema visual: modern (padrao), corporate (relatorios), editorial (livros/historias/artigos), minimal (limpo)."},
+            "page_size": {"type": "string", "enum": ["A4", "Letter"], "description": "Tamanho da pagina (padrao A4)."},
+            "orientation": {"type": "string", "enum": ["portrait", "landscape"], "description": "Orientacao da pagina (padrao portrait)."},
+        },
+        ["output_path"],
+    ),
+    _schema(
         "search_files",
         "Busca texto ou regex dentro dos arquivos de uma pasta.",
         {
@@ -1017,11 +1139,11 @@ OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
     _schema(
         "run_command",
-        "Executa um comando no PowerShell do Windows e retorna stdout/stderr e exit code.",
+        "Executa um comando no Windows PowerShell 5.1 e retorna stdout/stderr e exit code. PROIBIDO usar Internet Explorer (iexplore, InternetExplorer.Application, Microsoft.HTMLFile, mshta) ou objetos COM legados. Use apenas cmdlets validos do PowerShell 5.1 (ex: -ErrorAction SilentlyContinue, nunca --erroraction), `python` ou `msedge --headless --disable-gpu --print-to-pdf=...` para converter HTML em PDF.",
         {
-            "command": {"type": "string", "description": "Comando PowerShell a executar."},
-            "cwd": {"type": "string", "description": "Diretório de trabalho (opcional)."},
-            "timeout": {"type": "integer", "description": "Timeout em segundos (padrão 60)."},
+            "command": {"type": "string", "description": "Comando PowerShell 5.1 valido a executar (sem Internet Explorer / COM legado)."},
+            "cwd": {"type": "string", "description": "Diretorio de trabalho (opcional)."},
+            "timeout": {"type": "integer", "description": "Timeout em segundos (padrao 60)."},
         },
         ["command"],
     ),

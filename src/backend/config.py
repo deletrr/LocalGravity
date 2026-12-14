@@ -47,6 +47,23 @@ def _recommended_cpu_threads() -> int:
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "ollama_url": "http://127.0.0.1:11434",
+    "ollama_servers": [
+        {
+            "id": "local",
+            "name": "Local (Este PC)",
+            "url": "http://127.0.0.1:11434",
+            "enabled": True,
+            "is_local": True,
+            "specs": {
+                "vram_gb": 0,
+                "gpu_count": 0,
+                "gpu_vendor": "",
+                "ram_gb": 0,
+                "cpu_threads": 0,
+            },
+        }
+    ],
+    "cluster_parallel_enabled": True,
     "default_model": "",
     "workspace": str(Path.home() / "Desktop"),
     "execution_mode": "auto",  # "auto" | "confirm" | "chat_only"

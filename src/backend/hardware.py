@@ -168,14 +168,15 @@ def get_gpu_stats() -> list[dict[str, Any]]:
         return []
 
 
-def _collect_hardware_now() -> dict[str, Any]:
+def _collect_hardware_now(include_cluster: bool = True) -> dict[str, Any]:
     mem = psutil.virtual_memory()
     gpus = get_gpu_stats()
     total_vram_gb = round(sum(g["vram_total_mb"] for g in gpus) / 1024.0, 2) if gpus else 0.0
     used_vram_gb = round(sum(g["vram_used_mb"] for g in gpus) / 1024.0, 2) if gpus else 0.0
     disk = psutil.disk_usage(os.path.splitdrive(os.getcwd())[0] + "\\" if os.name == "nt" else "/")
     running = is_ollama_running()
-    return {
+    local_running_models = list_running_models() if running else []
+    snap: dict[str, Any] = {
         "cpu_percent": psutil.cpu_percent(interval=None),
         "cpu_cores_physical": psutil.cpu_count(logical=False) or 1,
         "cpu_cores_logical": psutil.cpu_count(logical=True) or 1,
@@ -188,8 +189,21 @@ def _collect_hardware_now() -> dict[str, Any]:
         "total_vram_gb": total_vram_gb,
         "used_vram_gb": used_vram_gb,
         "ollama_running": running,
-        "running_models": list_running_models() if running else [],
+        "running_models": local_running_models,
     }
+    if include_cluster:
+        try:
+            from . import cluster
+
+            c_snap = cluster.get_cluster_snapshot(local_hw=snap, force=True)
+            snap["cluster"] = {k: v for k, v in c_snap.items() if k != "all_models"}
+            if c_snap.get("online_servers", 0) > 0:
+                snap["ollama_running"] = True
+            if c_snap.get("running_models"):
+                snap["running_models"] = c_snap["running_models"]
+        except Exception:
+            pass
+    return snap
 
 
 def _monitor_loop() -> None:
@@ -214,10 +228,15 @@ def start_background_monitor() -> None:
     threading.Thread(target=_monitor_loop, daemon=True, name="hw-monitor").start()
 
 
-def get_hardware_snapshot(force: bool = False) -> dict[str, Any]:
+def get_hardware_snapshot(force: bool = False, local_only: bool = False) -> dict[str, Any]:
     """Return cached hardware snapshot instantly so UI never freezes."""
     global _HW_CACHE
     start_background_monitor()
+    if local_only:
+        with _HW_LOCK:
+            if _HW_CACHE is not None and not force:
+                return {k: v for k, v in _HW_CACHE.items() if k != "cluster"}
+        return _collect_hardware_now(include_cluster=False)
     if not force:
         with _HW_LOCK:
             if _HW_CACHE is not None:
@@ -239,7 +258,7 @@ def get_hardware_snapshot(force: bool = False) -> dict[str, Any]:
             "ollama_running": False,
             "running_models": [],
         }
-    snap = _collect_hardware_now()
+    snap = _collect_hardware_now(include_cluster=True)
     with _HW_LOCK:
         _HW_CACHE = snap
     return dict(snap)
@@ -521,30 +540,50 @@ def list_running_models(url: str | None = None) -> list[dict[str, Any]]:
 
 def unload_models(model_name: str | None = None, url: str | None = None) -> dict[str, Any]:
     """Unload running model(s) from GPU VRAM and RAM using Ollama keep_alive=0."""
-    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
-    running = list_running_models(base)
-    targets = [m["name"] for m in running if m.get("name")]
-    if model_name and model_name not in targets:
-        targets.append(model_name)
+    target_urls: list[str] = []
+    if url:
+        target_urls = [url.rstrip("/")]
+    else:
+        try:
+            from . import cluster
 
-    if not targets:
-        get_hardware_snapshot(force=True)
-        return {"ok": True, "unloaded": [], "message": "Nenhum modelo carregado na memoria."}
+            c_snap = cluster.get_cluster_snapshot()
+            target_urls = [s["url"] for s in c_snap.get("servers", []) if s.get("enabled") and s.get("online")]
+        except Exception:
+            pass
+        if not target_urls:
+            target_urls = [str(load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")]
 
     unloaded: list[str] = []
     errors: list[str] = []
-    local = _is_local_ollama_url(base)
-    t = httpx.Timeout(10.0, connect=1.5)
-    with httpx.Client(trust_env=not local, timeout=t) as client:
-        for name in targets:
-            try:
-                r = client.post(f"{base}/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
-                if r.status_code == 200:
-                    unloaded.append(name)
-                else:
-                    errors.append(f"{name}: HTTP {r.status_code}")
-            except Exception as e:
-                errors.append(f"{name}: {e}")
+    for base in target_urls:
+        running = list_running_models(base)
+        targets = [m["name"] for m in running if m.get("name")]
+        if model_name:
+            if model_name in targets:
+                targets = [model_name]
+            elif len(target_urls) == 1:
+                targets = [model_name]
+            else:
+                continue
+        if not targets:
+            continue
+        local = _is_local_ollama_url(base)
+        t = httpx.Timeout(10.0, connect=1.5)
+        with httpx.Client(trust_env=not local, timeout=t) as client:
+            for name in targets:
+                try:
+                    r = client.post(f"{base}/api/generate", json={"model": name, "prompt": "", "keep_alive": 0})
+                    if r.status_code == 200:
+                        unloaded.append(name if len(target_urls) == 1 else f"{name}@{base}")
+                    else:
+                        errors.append(f"{name}: HTTP {r.status_code}")
+                except Exception as e:
+                    errors.append(f"{name}: {e}")
+
+    if not unloaded and not errors:
+        get_hardware_snapshot(force=True)
+        return {"ok": True, "unloaded": [], "message": "Nenhum modelo carregado na memoria."}
 
     # Refresh hardware snapshot so VRAM drop shows immediately in the UI
     time.sleep(0.4)

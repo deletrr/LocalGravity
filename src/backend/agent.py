@@ -12,7 +12,7 @@ from typing import Any, AsyncGenerator
 
 import httpx
 
-from . import database, hardware, learning_db, media_engine, multi_model, skills_manager, tools
+from . import cluster, database, hardware, learning_db, media_engine, multi_model, skills_manager, tools
 from .config import load_config
 
 # Active run cancellation & approval events
@@ -102,6 +102,15 @@ def _build_system_prompt(
 
     hw = hardware.get_hardware_snapshot()
     gpu_desc = ", ".join(f"{g['name']} ({int(g['vram_total_mb'])}MB)" for g in hw.get("gpus", [])) or "CPU"
+    c_info = hw.get("cluster") or {}
+    if int(c_info.get("online_servers") or 0) >= 2:
+        hw_line = (
+            f"Cluster ativo ({c_info['online_servers']} servidores em paralelo): "
+            f"{c_info.get('total_vram_gb', 0)} GB VRAM ({c_info.get('total_gpus', 0)}x GPU), "
+            f"{c_info.get('total_ram_gb', 0)} GB RAM, {c_info.get('total_cpu_threads', 0)} threads CPU"
+        )
+    else:
+        hw_line = f"Hardware local: {hw['cpu_cores_logical']} threads CPU, {hw['ram_total_gb']} GB RAM, GPUs: {gpu_desc}"
 
     mode_note = (
         "Modo CHAT APENAS: não tente executar ferramentas; responda diretamente."
@@ -127,16 +136,20 @@ Responda sempre no idioma do usuário (geralmente Português do Brasil).
 ## Ambiente Atual
 - Sistema Operacional: Windows
 - Workspace ativo: `{workspace}`
-- Hardware local: {hw['cpu_cores_logical']} threads CPU, {hw['ram_total_gb']} GB RAM, GPUs: {gpu_desc}
+- {hw_line}
 - {mode_note}
 
 ## Regras de Operacao (Padrao Antigravity)
-1. **Edicao real obrigatoria**: sempre que o usuario pedir para criar, editar, corrigir ou adicionar algo em um projeto (HTML, CSS, JS, Python, dados, imagens), EXECUTE de fato as ferramentas (`list_directory`, `read_file`, `edit_file`, `write_file`, `download_file`, `generate_image`, `generate_video`, `generate_audio`, `run_command`) em TODOS os arquivos necessarios (nao pare na metade; se atualizar `data.js`, atualize tambem `index.html`, `styles.css` e `app.js` quando precisarem refletir a mudanca).
+1. **Edicao real obrigatoria**: sempre que o usuario pedir para criar, editar, corrigir ou adicionar algo em um projeto (HTML, CSS, JS, Python, dados, PDF, imagens), EXECUTE de fato as ferramentas (`list_directory`, `read_file`, `edit_file`, `write_file`, `create_pdf`, `download_file`, `generate_image`, `generate_video`, `generate_audio`, `run_command`) em TODOS os arquivos necessarios (nao pare na metade; se atualizar `data.js`, atualize tambem `index.html`, `styles.css` e `app.js` quando precisarem refletir a mudanca). Para criar ou converter PDFs, use SEMPRE a ferramenta nativa `create_pdf` (nunca gambiarras no PowerShell).
 2. **Geracao de midia via modelo predefinido**: sempre que o usuario pedir para criar/gerar uma imagem, foto, ilustracao, banner, video ou audio/voz, NUNCA diga que nao consegue gerar midia — chame obrigatoriamente `generate_image`, `generate_video` ou `generate_audio`, que acionam automaticamente o modelo predefinido de midia configurado pelo usuario.
 3. **NUNCA cole arquivos inteiros ou blocos gigantes de codigo no chat** quando o objetivo e alterar arquivos no disco. Salve direto com `write_file`/`edit_file`. Isso evita lentidao e desperdicio de tokens.
 4. **Baixar assets de verdade**: se o usuario pedir para baixar imagens, icones, bibliotecas ou arquivos para o projeto, use `download_file` e salve em pastas locais do projeto (ex: `assets/img/`) usando caminhos relativos (`./assets/img/...`), que funcionam normalmente abrindo o HTML no navegador.
 5. **Pesquisa real**: para dados atualizados, tabelas ou paginas dinamicas (JavaScript), use `browser_search_and_read` ou `browser_open`. Nunca invente dados ficticios.
-6. **Controle do SO e Skills**: use `run_command`, `get_system_info`, `open_app_or_url`, `take_screenshot`, `gui_action` e `read_skill` quando relevantes.
+6. **Controle do SO, PowerShell e Restricao Total ao Internet Explorer**:
+   - NUNCA use o antigo Internet Explorer (`iexplore`, `InternetExplorer.Application`, `Microsoft.HTMLFile`, `mshtml`, `mshta`, `SHDocVw`) nem objetos COM inexistentes (`New-Object -Com Object`). Eles sao bloqueados.
+   - Nao invente comandos ou flags POSIX no PowerShell 5.1 (use `-ErrorAction SilentlyContinue`, nunca `--erroraction`; prefira `read_file`/`write_file`/`edit_file` em vez de comandos shell para editar arquivos).
+   - Para criar ou converter arquivos em PDF, use SEMPRE a ferramenta nativa `create_pdf` (suporta Markdown estruturado, HTML/CSS ou conversao direta de `.md`/`.html` com 4 temas visuais). Nunca use Internet Explorer.
+   - Se um comando falhar, leia o erro e troque de abordagem imediatamente em vez de repetir o mesmo comando quebrado.
 {style_rule}
 8. **Comportamentos somente sob pedido explicito**: NUNCA crie ou salve comportamentos de forma autonoma; apenas crie um comportamento quando o usuario pedir explicitamente.
 {skills_section}
@@ -412,17 +425,20 @@ async def run_agent_stream(
 
     yield sse("run_started", {"conversation_id": conversation_id, "model": model})
 
-    # Ensure Ollama is running
-    if not hardware.is_ollama_running(ollama_url):
+    # Ensure at least one Ollama server (local or remote cluster) is online
+    c_snap = await asyncio.to_thread(cluster.get_cluster_snapshot, cfg, None, False)
+    any_online = int(c_snap.get("online_servers") or 0) > 0
+    if not any_online and not hardware.is_ollama_running(ollama_url):
         if cfg.get("auto_start_ollama", True):
-            yield sse("status", {"message": "Iniciando servidor Ollama com aceleração máxima de GPU..."})
+            yield sse("status", {"message": "Iniciando servidor Ollama com aceleracao maxima de GPU..."})
             res = await asyncio.to_thread(hardware.start_ollama_optimized)
+            cluster.invalidate_cluster_cache()
             if not res.get("ok"):
                 yield sse("error", {"message": res.get("message", "Ollama offline.")})
                 ACTIVE_RUNS.pop(run_id, None)
                 return
         else:
-            yield sse("error", {"message": "Ollama está offline. Inicie o Ollama no painel de Hardware."})
+            yield sse("error", {"message": "Ollama esta offline. Inicie o Ollama na aba Configuracoes."})
             ACTIVE_RUNS.pop(run_id, None)
             return
 
@@ -480,10 +496,16 @@ async def run_agent_stream(
                 active_model = r_model
                 yield sse("status", {"message": f"Multi-Modelo: roteando para especialista em pesquisa ({active_model})..."})
 
-        # Ensure VRAM slot is prepared cleanly before switching models
-        slot_res = await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg)
+    # Pick best online server for active_model (supports parallel multi-server cluster routing)
+    picked_srv = await asyncio.to_thread(cluster.pick_server_for_model, active_model, cfg)
+    ollama_url = str(picked_srv.get("url") or ollama_url).rstrip("/")
+    active_server_name = str(picked_srv.get("name") or ollama_url)
+
+    if multi_enabled:
+        # Ensure VRAM slot is prepared cleanly on the chosen server before switching models
+        slot_res = await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg, ollama_url)
         if slot_res.get("unloaded"):
-            yield sse("status", {"message": f"VRAM otimizada: descarregado {', '.join(slot_res['unloaded'])} para carregar {active_model}..."})
+            yield sse("status", {"message": f"VRAM otimizada ({active_server_name}): descarregado {', '.join(slot_res['unloaded'])} para carregar {active_model}..."})
 
     # Dynamic performance tuning for small, medium and heavy models (e.g. 9B vs 14B vs 26B+)
     use_precise = (intent["technical"] or p_mode == "photo") and not (active_behavior and not intent["code_change"] and not intent["debug"])
@@ -500,7 +522,7 @@ async def run_agent_stream(
         options["temperature"] = max(float(options.get("temperature", 0.3)), 0.6)
         options["top_p"] = 0.92
     hardware.log_ollama_activity(
-        f"[TURNO] Modelo={active_model} | ModoPrompt={p_mode} | Comportamento={active_behavior or 'padrao'} | Perfil={perf_profile} | Preciso={use_precise} | Acoes={sorted(slash_cmds) or 'auto'}"
+        f"[TURNO @ {active_server_name}] Modelo={active_model} | ModoPrompt={p_mode} | Comportamento={active_behavior or 'padrao'} | Perfil={perf_profile} | Preciso={use_precise} | Acoes={sorted(slash_cmds) or 'auto'}"
     )
 
     # Cooperative Multi-Model Pipeline when /equipe or /clonar-design or research+code combo is requested
@@ -660,12 +682,15 @@ async def run_agent_stream(
                 if b_res.get("ok"):
                     pre_context_notes.append(str(b_out))
 
-        # Hand off cleanly to Coder specialist with VRAM preparation before applying edits
+        # Hand off cleanly to Coder specialist with cluster routing & VRAM preparation before applying edits
         if has_code_action and c_model:
             active_model = c_model
-            await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg)
+            picked_srv = await asyncio.to_thread(cluster.pick_server_for_model, active_model, cfg)
+            ollama_url = str(picked_srv.get("url") or ollama_url).rstrip("/")
+            active_server_name = str(picked_srv.get("name") or ollama_url)
+            await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg, ollama_url)
             options, perf_profile = hardware.compute_optimal_options(active_model, cfg, precise=True)
-            yield sse("status", {"message": f"Equipe Multi-Modelo [Entrega]: Especialista Codigo ({c_model}) aplicando no workspace..."})
+            yield sse("status", {"message": f"Equipe Multi-Modelo [Entrega @ {active_server_name}]: Especialista Codigo ({c_model}) aplicando no workspace..."})
 
     # Build message history using ultra-compact SQLite checkpoint (learning.db) to relieve VRAM/KV cache
     full_history = database.get_messages(conversation_id)
@@ -761,6 +786,8 @@ async def run_agent_stream(
     total_eval_ns = 0
     oom_retries = 0
 
+    leased_url = ollama_url
+    cluster.acquire_server_lease(leased_url)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
             step = 0
@@ -1094,4 +1121,5 @@ async def run_agent_stream(
     except Exception as e:
         yield sse("error", {"message": f"Erro interno no agente: {e}"})
     finally:
+        cluster.release_server_lease(leased_url)
         ACTIVE_RUNS.pop(run_id, None)

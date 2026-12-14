@@ -476,7 +476,9 @@ async function refreshOllamaLogs() {
   ollamaLogRefreshing = true;
   try {
     const data = await api("/api/ollama/logs?tail=120");
-    const running = (data.running_models || []).map((m) => `${m.name} (${m.size_vram_gb}GB VRAM)`).join(" | ");
+    const running = (data.running_models || [])
+      .map((m) => `${m.name} (${m.size_vram_gb}GB VRAM${m.server_name ? " @ " + m.server_name : ""})`)
+      .join(" | ");
     $("ollamaVramBanner").textContent = running ? `Na VRAM agora: ${running}` : "Na VRAM agora: nenhum modelo carregado";
 
     const parts = [];
@@ -537,6 +539,7 @@ async function loadSettings() {
   if ($("behaviorSelect") && cfg.active_behavior_id) $("behaviorSelect").value = cfg.active_behavior_id;
 
   $("cfgOllamaUrl").value = cfg.ollama_url || "http://127.0.0.1:11434";
+  if ($("cfgClusterParallel")) $("cfgClusterParallel").checked = cfg.cluster_parallel_enabled !== false;
   $("cfgNumCtx").value = cfg.num_ctx || 16384;
   $("cfgNumGpu").value = cfg.num_gpu ?? 999;
   $("cfgNumThread").value = cfg.num_thread || 16;
@@ -560,7 +563,11 @@ async function refreshMultiModelPlan() {
     }
     if ($("mmPlanMode")) $("mmPlanMode").textContent = plan.mode_label || "Plano Multi-Modelo";
     if ($("mmPlanMetrics")) {
-      const modeTag = plan.parallel_subtasks ? "Paralelo" : "Sequencial";
+      const modeTag = plan.cluster_parallel
+        ? `Cluster ${plan.online_servers}x Paralelo`
+        : plan.parallel_subtasks
+          ? "Paralelo"
+          : "Sequencial";
       $("mmPlanMetrics").textContent = `${plan.total_vram_gb}GB VRAM | ${modeTag}`;
     }
     if ($("mmPlanRec")) $("mmPlanRec").textContent = plan.recommendation || "";
@@ -893,7 +900,13 @@ async function refreshModels() {
     data.models.forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m.name;
-      opt.textContent = `${m.name} (${m.size_gb} GB)`;
+      const srvTag =
+        (m.server_count || 1) >= 2
+          ? ` [${m.server_count} servidores]`
+          : m.server_name && !String(m.server_url || "").includes("127.0.0.1") && !String(m.server_url || "").includes("localhost")
+            ? ` [${m.server_name}]`
+            : "";
+      opt.textContent = `${m.name} (${m.size_gb} GB)${srvTag}`;
       sel.appendChild(opt);
     });
     populateSpecialistSelects(data.models);
@@ -910,11 +923,164 @@ async function refreshModels() {
   }
 }
 
+function renderClusterServers(clusterData) {
+  const listEl = $("clusterServersList");
+  const badge = $("clusterStatusBadge");
+  if (!clusterData) return;
+
+  const onlineCount = Number(clusterData.online_servers || 0);
+  const totalCount = Number(clusterData.total_servers || 0);
+  if (badge) {
+    if (clusterData.parallel_active) {
+      badge.textContent = `${onlineCount} servidores em paralelo`;
+      badge.className = "mm-status-badge on";
+    } else if (onlineCount > 0) {
+      badge.textContent = `${onlineCount}/${totalCount} online`;
+      badge.className = "mm-status-badge on";
+    } else {
+      badge.textContent = "Offline";
+      badge.className = "mm-status-badge off";
+    }
+  }
+  if (!listEl) return;
+
+  const servers = clusterData.servers || [];
+  state.clusterServers = servers;
+  if (!servers.length) {
+    listEl.innerHTML = '<div class="muted-label empty-hint">Nenhum servidor configurado.</div>';
+    return;
+  }
+
+  listEl.innerHTML = "";
+  servers.forEach((s) => {
+    const card = document.createElement("div");
+    card.className = "cluster-server-card" + (s.online ? " online" : "") + (!s.enabled ? " disabled" : "");
+    const dotCls = s.online ? "online" : "offline";
+    const statusTxt = !s.enabled
+      ? "Pausado"
+      : s.online
+        ? `Online (${s.latency_ms}ms | ${s.models_count} modelos)`
+        : `Offline${s.error ? ": " + s.error.slice(0, 48) : ""}`;
+    const specParts = [];
+    if (s.vram_gb > 0) specParts.push(`VRAM ${Number(s.vram_gb).toFixed(1)} GB`);
+    if (s.gpu_count > 0) specParts.push(`${s.gpu_count}x GPU`);
+    if (s.ram_gb > 0) specParts.push(`RAM ${Number(s.ram_gb).toFixed(0)} GB`);
+    if (s.cpu_threads > 0) specParts.push(`${s.cpu_threads}T CPU`);
+    if (s.telemetry_live) specParts.push("Ao vivo");
+    const specsLine = specParts.length
+      ? specParts.join(" | ")
+      : "Especificacoes nao informadas (clique em Editar para somar no cluster)";
+
+    card.innerHTML = `
+      <div class="cluster-server-top">
+        <span class="cluster-server-name">
+          <span class="status-dot ${dotCls}"></span>
+          <span>${escapeHtml(s.name)}</span>
+        </span>
+        <span class="muted-label">${escapeHtml(statusTxt)}</span>
+      </div>
+      <div class="cluster-server-url">${escapeHtml(s.url)}</div>
+      <div class="cluster-server-specs">${escapeHtml(specsLine)}</div>
+      <div class="cluster-server-actions">
+        <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;">
+          <input type="checkbox" data-act="toggle" ${s.enabled ? "checked" : ""} style="width:auto;" />
+          <span>Ativo</span>
+        </label>
+        <button class="mini-btn" type="button" data-act="test">Testar</button>
+        ${!s.is_local ? '<button class="mini-btn" type="button" data-act="edit">Editar</button>' : ""}
+        ${!s.is_local ? '<button class="mini-btn unload-btn" type="button" data-act="delete">Remover</button>' : ""}
+      </div>
+    `;
+
+    card.querySelector('[data-act="toggle"]').onchange = async (e) => {
+      try {
+        await api("/api/servers", {
+          method: "POST",
+          body: JSON.stringify({
+            id: s.id,
+            name: s.name,
+            url: s.url,
+            enabled: e.target.checked,
+            specs: s.specs || {},
+          }),
+          timeoutMs: 12000,
+        });
+        await Promise.all([refreshHardware(), refreshModels(), refreshMultiModelPlan()]);
+      } catch (err) {
+        alert("Erro ao atualizar servidor: " + err.message);
+      }
+    };
+
+    card.querySelector('[data-act="test"]').onclick = async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      btn.textContent = "Testando...";
+      try {
+        const res = await api("/api/servers/test", {
+          method: "POST",
+          body: JSON.stringify({ url: s.url }),
+          timeoutMs: 10000,
+        });
+        const info = res.server || {};
+        $("urlStatusMsg").textContent = res.ok
+          ? `${s.name}: online (${info.latency_ms}ms, ${info.models_count} modelos)`
+          : `${s.name}: offline (${info.error || "sem resposta"})`;
+        await refreshHardware();
+      } catch (err) {
+        $("urlStatusMsg").textContent = "Erro ao testar: " + err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Testar";
+      }
+    };
+
+    const editBtn = card.querySelector('[data-act="edit"]');
+    if (editBtn) {
+      editBtn.onclick = () => openServerForm(s);
+    }
+
+    const delBtn = card.querySelector('[data-act="delete"]');
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        if (!confirm(`Remover o servidor "${s.name}" (${s.url}) da lista?`)) return;
+        try {
+          await api(`/api/servers/${encodeURIComponent(s.id)}`, { method: "DELETE", timeoutMs: 10000 });
+          await Promise.all([refreshHardware(), refreshModels(), refreshMultiModelPlan()]);
+        } catch (err) {
+          alert("Erro ao remover servidor: " + err.message);
+        }
+      };
+    }
+
+    listEl.appendChild(card);
+  });
+}
+
+function openServerForm(editSrv = null) {
+  const box = $("addServerBox");
+  if (!box) return;
+  box.classList.remove("hidden");
+  $("addServerTitle").textContent = editSrv ? `Editar Servidor: ${editSrv.name}` : "Adicionar Servidor / Rede Ollama";
+  $("srvEditId").value = editSrv ? editSrv.id : "";
+  $("srvNameInput").value = editSrv ? editSrv.name : "";
+  $("srvUrlInput").value = editSrv ? editSrv.url : "";
+  const sp = (editSrv && editSrv.specs) || {};
+  $("srvVramInput").value = sp.vram_gb || "";
+  $("srvGpuCountInput").value = sp.gpu_count || "";
+  $("srvRamInput").value = sp.ram_gb || "";
+  $("srvCpuThreadsInput").value = sp.cpu_threads || "";
+  $("srvFormStatus").textContent = "";
+  $("srvNameInput").focus();
+}
+
 async function refreshHardware() {
   if (hwRefreshing) return;
   hwRefreshing = true;
   try {
     const hw = await api("/api/hardware");
+    const c = hw.cluster || null;
+    if (c) renderClusterServers(c);
+
     const dot = $("ollamaDot");
     const wasOffline = dot.classList.contains("offline");
     dot.className = "status-dot " + (hw.ollama_running ? "online" : "offline");
@@ -922,10 +1088,16 @@ async function refreshHardware() {
       refreshModels();
     }
 
-    const vramStr = hw.gpus.length
-      ? `VRAM ${hw.used_vram_gb.toFixed(1)}/${hw.total_vram_gb.toFixed(0)}GB (${hw.gpus.length}x GPU)`
-      : "CPU Only";
-    $("hwSummary").textContent = `${vramStr} | CPU ${Math.round(hw.cpu_percent)}% | RAM ${hw.ram_used_gb.toFixed(1)}/${hw.ram_total_gb.toFixed(0)}GB`;
+    if (c && c.online_servers >= 2) {
+      const modeTxt = c.parallel_active ? "Paralelo" : "Cluster";
+      $("hwSummary").textContent =
+        `${modeTxt} (${c.online_servers} nos): VRAM ${Number(c.used_vram_gb).toFixed(1)}/${Number(c.total_vram_gb).toFixed(0)}GB (${c.total_gpus}x GPU) | ${Number(c.total_ram_gb).toFixed(0)}GB RAM | ${c.total_cpu_threads}T CPU`;
+    } else {
+      const vramStr = hw.gpus.length
+        ? `VRAM ${hw.used_vram_gb.toFixed(1)}/${hw.total_vram_gb.toFixed(0)}GB (${hw.gpus.length}x GPU)`
+        : "CPU Only";
+      $("hwSummary").textContent = `${vramStr} | CPU ${Math.round(hw.cpu_percent)}% | RAM ${hw.ram_used_gb.toFixed(1)}/${hw.ram_total_gb.toFixed(0)}GB`;
+    }
 
     const gpuVendorLabel = (rawName) => {
       const n = String(rawName || "").toLowerCase();
@@ -935,6 +1107,34 @@ async function refreshHardware() {
       return "GPU";
     };
     const cards = [];
+
+    // Combined cluster capacity card whenever 2+ servers are configured
+    if (c && c.total_servers >= 2) {
+      const vramPct = c.total_vram_gb > 0 ? Math.min(100, Math.round((c.used_vram_gb / c.total_vram_gb) * 100)) : 0;
+      cards.push(`
+        <div class="cluster-total-card">
+          <div class="cluster-total-head">
+            <span>Total Disponivel (${c.online_servers}/${c.total_servers} maquinas online)</span>
+            <span>${c.parallel_active ? "Paralelo Ativo" : "Paralelo Inativo"}</span>
+          </div>
+          <div class="cluster-total-grid">
+            <div class="cluster-metric-pill">
+              <span class="cluster-metric-label">VRAM Somada (${c.total_gpus}x GPU)</span>
+              <span class="cluster-metric-val">${Number(c.used_vram_gb).toFixed(1)} / ${Number(c.total_vram_gb).toFixed(1)} GB (${vramPct}%)</span>
+            </div>
+            <div class="cluster-metric-pill">
+              <span class="cluster-metric-label">RAM Somada</span>
+              <span class="cluster-metric-val">${Number(c.total_ram_gb).toFixed(0)} GB</span>
+            </div>
+            <div class="cluster-metric-pill">
+              <span class="cluster-metric-label">CPU Somada</span>
+              <span class="cluster-metric-val">${c.total_cpu_threads} Threads</span>
+            </div>
+          </div>
+        </div>
+      `);
+    }
+
     hw.gpus.forEach((g, idx) => {
       const pct = g.vram_total_mb ? Math.round((g.vram_used_mb / g.vram_total_mb) * 100) : 0;
       const vendor = gpuVendorLabel(g.name);
@@ -951,19 +1151,41 @@ async function refreshHardware() {
     cards.push(`
       <div class="hw-bar-card">
         <div class="hw-bar-head">
-          <span>CPU (${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T)</span>
+          <span>CPU Local (${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T)</span>
           <span>${hw.cpu_percent.toFixed(0)}%</span>
         </div>
         <div class="hw-bar-track"><div class="hw-bar-fill" style="width:${hw.cpu_percent}%"></div></div>
       </div>
       <div class="hw-bar-card">
         <div class="hw-bar-head">
-          <span>Memoria RAM</span>
+          <span>Memoria RAM Local</span>
           <span>${hw.ram_used_gb.toFixed(1)} / ${hw.ram_total_gb.toFixed(1)} GB (${hw.ram_percent.toFixed(0)}%)</span>
         </div>
         <div class="hw-bar-track"><div class="hw-bar-fill" style="width:${hw.ram_percent}%"></div></div>
       </div>
     `);
+
+    // Remote online servers summary cards
+    if (c && c.servers) {
+      c.servers
+        .filter((s) => !s.is_local && s.enabled)
+        .forEach((s) => {
+          const pct = s.vram_gb > 0 ? Math.min(100, Math.round((s.used_vram_gb / s.vram_gb) * 100)) : 0;
+          const rightTxt = s.online
+            ? `${Number(s.used_vram_gb).toFixed(1)} / ${Number(s.vram_gb).toFixed(1)} GB VRAM | ${s.gpu_count}x GPU | ${Number(s.ram_gb).toFixed(0)}GB RAM | ${s.cpu_threads}T`
+            : "Offline";
+          cards.push(`
+            <div class="hw-bar-card">
+              <div class="hw-bar-head">
+                <span>Rede: ${escapeHtml(s.name)} (${s.online ? s.latency_ms + "ms" : "offline"})</span>
+                <span>${escapeHtml(rightTxt)}</span>
+              </div>
+              <div class="hw-bar-track"><div class="hw-bar-fill" style="width:${s.online ? pct : 0}%"></div></div>
+            </div>
+          `);
+        });
+    }
+
     $("hwCards").innerHTML = cards.join("");
   } catch (_) {
   } finally {
@@ -1752,8 +1974,7 @@ async function applyOllamaUrlAndTest() {
   $("urlStatusMsg").textContent = `Conectando em ${url}...`;
   await api("/api/settings", { method: "POST", body: JSON.stringify({ ollama_url: url }) });
   const res = await api("/api/ollama/start", { method: "POST" });
-  await refreshModels();
-  await refreshHardware();
+  await Promise.all([refreshModels(), refreshHardware(), refreshMultiModelPlan()]);
   $("urlStatusMsg").textContent = res.ok ? `Conectado com sucesso em ${url}` : res.message;
 }
 
@@ -2194,6 +2415,124 @@ function bindEvents() {
     out.textContent += (res.output || res.error || "") + "\n";
     out.scrollTop = out.scrollHeight;
   });
+
+  // Cluster / Multi-Server Controls
+  if ($("cfgClusterParallel")) {
+    $("cfgClusterParallel").onchange = async (e) => {
+      try {
+        const res = await api("/api/servers/parallel", {
+          method: "POST",
+          body: JSON.stringify({ enabled: e.target.checked }),
+          timeoutMs: 12000,
+        });
+        if (res.cluster) renderClusterServers(res.cluster);
+        await Promise.all([refreshHardware(), refreshMultiModelPlan()]);
+        $("urlStatusMsg").textContent = e.target.checked
+          ? "Execucao paralela entre servidores ativada."
+          : "Execucao paralela entre servidores desativada.";
+      } catch (err) {
+        $("urlStatusMsg").textContent = "Erro ao alterar modo paralelo: " + err.message;
+      }
+    };
+  }
+
+  if ($("btnToggleAddServer")) {
+    $("btnToggleAddServer").onclick = () => {
+      const box = $("addServerBox");
+      if (!box) return;
+      if (!box.classList.contains("hidden") && !$("srvEditId").value) {
+        box.classList.add("hidden");
+      } else {
+        openServerForm(null);
+      }
+    };
+  }
+
+  if ($("btnCancelNewServer")) {
+    $("btnCancelNewServer").onclick = () => {
+      $("addServerBox")?.classList.add("hidden");
+    };
+  }
+
+  if ($("btnTestNewServer")) {
+    $("btnTestNewServer").onclick = async () => {
+      const rawUrl = ($("srvUrlInput")?.value || "").trim();
+      if (!rawUrl) {
+        $("srvFormStatus").textContent = "Informe o IP ou endereco do servidor para testar.";
+        return;
+      }
+      const normUrl = normalizeOllamaUrl(rawUrl);
+      $("srvUrlInput").value = normUrl;
+      $("srvFormStatus").textContent = `Testando conexao em ${normUrl}...`;
+      const btn = $("btnTestNewServer");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/servers/test", {
+          method: "POST",
+          body: JSON.stringify({ url: normUrl }),
+          timeoutMs: 10000,
+        });
+        const info = res.server || {};
+        if (res.ok) {
+          // Auto-fill hardware specs if remote LocalGravity telemetry was detected
+          if (info.telemetry_live) {
+            if (info.vram_gb > 0) $("srvVramInput").value = info.vram_gb;
+            if (info.gpu_count > 0) $("srvGpuCountInput").value = info.gpu_count;
+            if (info.ram_gb > 0) $("srvRamInput").value = info.ram_gb;
+            if (info.cpu_threads > 0) $("srvCpuThreadsInput").value = info.cpu_threads;
+          }
+          const liveNote = info.telemetry_live ? " | Hardware detectado ao vivo!" : "";
+          $("srvFormStatus").textContent = `Conectado (${info.latency_ms}ms | ${info.models_count} modelos${liveNote}).`;
+        } else {
+          $("srvFormStatus").textContent = `Nao foi possivel conectar: ${info.error || "verifique IP, porta 11434 e OLLAMA_HOST=0.0.0.0"}`;
+        }
+      } catch (err) {
+        $("srvFormStatus").textContent = "Erro ao testar rota: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($("btnSaveNewServer")) {
+    $("btnSaveNewServer").onclick = async () => {
+      const rawUrl = ($("srvUrlInput")?.value || "").trim();
+      if (!rawUrl) {
+        $("srvFormStatus").textContent = "Informe o IP ou endereco de rede do servidor.";
+        return;
+      }
+      const normUrl = normalizeOllamaUrl(rawUrl);
+      const name = ($("srvNameInput")?.value || "").trim() || normUrl;
+      const editId = ($("srvEditId")?.value || "").trim();
+      const specs = {
+        vram_gb: Number($("srvVramInput")?.value || 0),
+        gpu_count: Number($("srvGpuCountInput")?.value || 0),
+        ram_gb: Number($("srvRamInput")?.value || 0),
+        cpu_threads: Number($("srvCpuThreadsInput")?.value || 0),
+      };
+      const btn = $("btnSaveNewServer");
+      btn.disabled = true;
+      $("srvFormStatus").textContent = "Salvando e sincronizando especificacoes do cluster...";
+      try {
+        const res = await api("/api/servers", {
+          method: "POST",
+          body: JSON.stringify({ id: editId, name, url: normUrl, enabled: true, specs }),
+          timeoutMs: 15000,
+        });
+        $("addServerBox")?.classList.add("hidden");
+        if (res.cluster) renderClusterServers(res.cluster);
+        await Promise.all([refreshHardware(), refreshModels(), refreshMultiModelPlan()]);
+        const srv = res.server || {};
+        $("urlStatusMsg").textContent = srv.online
+          ? `Servidor "${name}" conectado (${srv.models_count || 0} modelos) e somado ao cluster.`
+          : `Servidor "${name}" salvo (atualmente offline; sera somado automaticamente assim que responder).`;
+      } catch (err) {
+        $("srvFormStatus").textContent = "Erro ao salvar servidor: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
 
   // Hardware Settings save
   $("btnSaveSettings").onclick = async () => {
