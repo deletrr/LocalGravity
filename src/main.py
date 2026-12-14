@@ -123,6 +123,23 @@ class DesktopBridge:
             return str(res[0])
         return None
 
+    def pick_file(self) -> str | None:
+        if _MAIN_WINDOW is None:
+            return None
+        import webview
+
+        res = _MAIN_WINDOW.create_file_dialog(
+            webview.FileDialog.OPEN,
+            allow_multiple=False,
+            file_types=(
+                "Conversas e Documentos (*.txt;*.json;*.jsonl;*.md;*.csv;*.log;*.pdf;*.docx;*.html)",
+                "Todos os Arquivos (*.*)",
+            ),
+        )
+        if res and len(res) > 0:
+            return str(res[0])
+        return None
+
 
 def run_desktop_ui() -> None:
     global _MAIN_WINDOW

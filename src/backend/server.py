@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import agent, database, debug_log, hardware, learning_db, skills_manager, tools
+from . import agent, behavior_engine, database, debug_log, hardware, learning_db, multi_model, skills_manager, tools
 from .config import get_frontend_dir, load_config, save_config
 
 app = FastAPI(title="LocalGravity API")
@@ -77,6 +77,23 @@ class ChatReq(BaseModel):
     attachments: list[dict[str, Any]] = []
     execution_mode: str | None = None
     prompt_mode: str | None = None
+    behavior_id: str | None = None
+
+
+class BehaviorCreateReq(BaseModel):
+    name: str
+    file_path: str = ""
+    instructions: str = ""
+    description: str = ""
+    workspace: str = ""
+    model: str = ""
+
+
+class BehaviorUpdateReq(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    instructions: str | None = None
+    enabled: bool | None = None
 
 
 class ApprovalReq(BaseModel):
@@ -257,6 +274,19 @@ async def get_model_recommendations(force: bool = False) -> dict[str, Any]:
     return await asyncio.to_thread(hardware.fetch_ollama_recommendations, force)
 
 
+@app.get("/api/models/search")
+async def search_ollama_models(q: str = "", category: str = "all") -> dict[str, Any]:
+    return await asyncio.to_thread(hardware.search_ollama_library, q, category)
+
+
+@app.post("/api/models/delete")
+async def delete_ollama_model(req: PullModelReq) -> dict[str, Any]:
+    res = await asyncio.to_thread(hardware.delete_ollama_model, req.model)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "Falha ao excluir modelo."))
+    return res
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
@@ -269,6 +299,39 @@ def get_settings() -> dict[str, Any]:
 @app.post("/api/settings")
 def update_settings(updates: dict[str, Any]) -> dict[str, Any]:
     return save_config(updates)
+
+
+@app.get("/api/multi-model/plan")
+async def get_multi_model_plan() -> dict[str, Any]:
+    return await asyncio.to_thread(multi_model.compute_multi_model_plan)
+
+
+@app.post("/api/multi-model/apply")
+async def apply_multi_model_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    """Save Multi-Model settings and cleanly restart local Ollama if slot policy changed."""
+    old_cfg = load_config()
+    old_plan = await asyncio.to_thread(multi_model.compute_multi_model_plan, old_cfg)
+    new_cfg = save_config(updates)
+    new_plan = await asyncio.to_thread(multi_model.compute_multi_model_plan, new_cfg)
+
+    restarted = False
+    restart_msg = ""
+    need_restart = (
+        old_plan.get("max_active_models") != new_plan.get("max_active_models")
+        or bool(old_cfg.get("multi_model_enabled")) != bool(new_cfg.get("multi_model_enabled"))
+    )
+    if need_restart and hardware._is_local_ollama_url(new_cfg.get("ollama_url", "http://127.0.0.1:11434")):
+        r = await asyncio.to_thread(hardware.start_ollama_optimized, True)
+        restarted = bool(r.get("ok"))
+        restart_msg = str(r.get("message") or "")
+
+    return {
+        "ok": True,
+        "settings": new_cfg,
+        "plan": new_plan,
+        "ollama_restarted": restarted,
+        "message": restart_msg or new_plan.get("mode_label", "Multi-Modelo salvo."),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +401,90 @@ def post_feedback(req: FeedbackReq) -> dict[str, Any]:
 @app.get("/api/learning/stats")
 def learning_stats() -> dict[str, int]:
     return learning_db.get_stats()
+
+
+# ---------------------------------------------------------------------------
+# Behavior Profiles (learning.db)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/behaviors")
+def list_behaviors_api() -> dict[str, Any]:
+    return {"behaviors": learning_db.list_behaviors()}
+
+
+@app.get("/api/behaviors/{bid}")
+def get_behavior_api(bid: str) -> dict[str, Any]:
+    b = learning_db.get_behavior(bid)
+    if not b:
+        raise HTTPException(404, "Comportamento nao encontrado.")
+    return b
+
+
+@app.post("/api/behaviors/create")
+async def create_behavior_api(req: BehaviorCreateReq):
+    """Create a behavior from a local file of unlimited size or instructions, streaming live SSE progress."""
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def _cb(msg: str) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, {"status": msg})
+
+    async def _worker() -> None:
+        try:
+            res = await asyncio.to_thread(
+                behavior_engine.create_behavior_from_source,
+                req.name,
+                req.file_path,
+                req.instructions,
+                req.description,
+                req.workspace or load_config().get("workspace", ""),
+                req.model,
+                _cb,
+            )
+            await queue.put({"done": True, **res})
+        except Exception as e:
+            await queue.put({"done": True, "ok": False, "error": str(e)})
+        finally:
+            await queue.put(None)
+
+    asyncio.create_task(_worker())
+
+    async def gen():
+        while True:
+            ev = await queue.get()
+            if ev is None:
+                break
+            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.put("/api/behaviors/{bid}")
+def update_behavior_api(bid: str, req: BehaviorUpdateReq) -> dict[str, Any]:
+    try:
+        updated = learning_db.update_behavior(
+            bid,
+            name=req.name,
+            description=req.description,
+            instructions=req.instructions,
+            enabled=req.enabled,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not updated:
+        raise HTTPException(404, "Comportamento nao encontrado.")
+    return updated
+
+
+@app.delete("/api/behaviors/{bid}")
+def delete_behavior_api(bid: str) -> dict[str, Any]:
+    ok = learning_db.delete_behavior(bid)
+    if not ok:
+        raise HTTPException(404, "Comportamento nao encontrado.")
+    cfg = load_config()
+    if cfg.get("active_behavior_id") == bid:
+        save_config({"active_behavior_id": ""})
+    return {"ok": True}
 
 
 @app.delete("/api/conversations/{cid}")
@@ -427,6 +574,7 @@ async def chat_stream(req: ChatReq):
             attachments=req.attachments,
             execution_mode=req.execution_mode,
             prompt_mode=req.prompt_mode,
+            behavior_id=req.behavior_id,
         ),
         media_type="text/event-stream",
     )

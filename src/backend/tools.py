@@ -17,7 +17,7 @@ import httpx
 import psutil
 from bs4 import BeautifulSoup
 
-from . import browser_engine, database, hardware, learning_db, media_engine, multi_model, skills_manager
+from . import behavior_engine, browser_engine, database, hardware, learning_db, media_engine, multi_model, skills_manager
 from .config import SCREENSHOTS_DIR
 
 
@@ -812,8 +812,8 @@ def tool_delegate_to_specialist(args: dict[str, Any], workspace: str) -> dict[st
     role = str(args.get("role", "coder")).lower()
     task = str(args.get("task", "")).strip()
     image_path = args.get("image_path")
-    if role not in ("coder", "vision", "research"):
-        return {"ok": False, "error": f"Especialista invalido: '{role}'. Use 'coder', 'vision' ou 'research'."}
+    if role not in ("coder", "vision", "research", "planner"):
+        return {"ok": False, "error": f"Especialista invalido: '{role}'. Use 'coder', 'vision', 'research' ou 'planner'."}
     if not task:
         return {"ok": False, "error": "Informe a tarefa em `task`."}
     return multi_model.run_specialist_subagent(role=role, task=task, workspace=workspace, image_path=image_path)
@@ -849,6 +849,36 @@ def tool_generate_audio(args: dict[str, Any], workspace: str) -> dict[str, Any]:
         workspace=workspace,
         filename=str(args.get("filename", "")),
     )
+
+
+def tool_create_behavior(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    res = behavior_engine.create_behavior_from_source(
+        name=str(args.get("name", "")),
+        file_path=str(args.get("file_path", "")),
+        instructions=str(args.get("instructions", "")),
+        description=str(args.get("description", "")),
+        workspace=workspace,
+    )
+    if not res.get("ok"):
+        return res
+    b = res.get("behavior") or {}
+    return {
+        "ok": True,
+        "behavior_id": b.get("id", ""),
+        "behavior_name": b.get("name", ""),
+        "output": res.get("output") or f"Comportamento '{b.get('name')}' salvo com sucesso em learning.db e adicionado ao menu Comportamentos.",
+    }
+
+
+def tool_list_behaviors(args: dict[str, Any], workspace: str) -> dict[str, Any]:
+    items = learning_db.list_behaviors()
+    if not items:
+        return {"ok": True, "output": "Nenhum comportamento salvo em learning.db ainda."}
+    lines = [
+        f"- {b['name']} (id={b['id']}, {b['source_chars']} chars analisados, {b['traits_count']} tracos): {b['description']}"
+        for b in items
+    ]
+    return {"ok": True, "output": "\n".join(lines)}
 
 
 # ---------------------------------------------------------------------------
@@ -889,6 +919,8 @@ TOOL_HANDLERS = {
     "generate_image": tool_generate_image,
     "generate_video": tool_generate_video,
     "generate_audio": tool_generate_audio,
+    "create_behavior": tool_create_behavior,
+    "list_behaviors": tool_list_behaviors,
 }
 
 CRITICAL_TOOLS = {"run_command", "delete_path", "kill_process", "gui_action"}
@@ -1145,9 +1177,9 @@ OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
     _schema(
         "delegate_to_specialist",
-        "Delega uma subtarefa para outro modelo local especialista (coder para programar/editar arquivos, vision para analisar imagens/screenshots, research para pesquisar na web).",
+        "Delega uma subtarefa para outro modelo local especialista (coder para programar/editar arquivos, vision para analisar imagens/screenshots, research para pesquisar na web, planner para planejar/revisar).",
         {
-            "role": {"type": "string", "enum": ["coder", "vision", "research"], "description": "Especialista alvo."},
+            "role": {"type": "string", "enum": ["coder", "vision", "research", "planner"], "description": "Especialista alvo."},
             "task": {"type": "string", "description": "Instrucao clara e completa do que o especialista deve fazer."},
             "image_path": {"type": "string", "description": "Opcional (apenas para role='vision'): caminho da imagem no disco."},
         },
@@ -1184,6 +1216,22 @@ OLLAMA_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "filename": {"type": "string", "description": "Nome opcional do arquivo (ex: narracao.wav)."},
         },
         ["prompt"],
+    ),
+    _schema(
+        "create_behavior",
+        "Cria um perfil de comportamento reutilizavel salvo em learning.db e adicionado ao menu Comportamentos. Le 100% de arquivos de conversa de QUALQUER tamanho (inclusive milhoes de caracteres, sem truncamento) via streaming Map-Reduce.",
+        {
+            "name": {"type": "string", "description": "Nome exato do comportamento definido pelo usuario no prompt (ex: Fotografo Editorial, Estilo Danilo)."},
+            "file_path": {"type": "string", "description": "Caminho completo ou relativo do arquivo de conversa/documento a analisar completamente sem limite de tamanho."},
+            "instructions": {"type": "string", "description": "Instrucoes extras ou regras diretas do comportamento definidas pelo usuario."},
+            "description": {"type": "string", "description": "Descricao curta opcional do comportamento."},
+        },
+        ["name"],
+    ),
+    _schema(
+        "list_behaviors",
+        "Lista todos os perfis de comportamento salvos no banco learning.db.",
+        {},
     ),
 ]
 

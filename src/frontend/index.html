@@ -87,6 +87,7 @@
           <button class="side-tab active" data-tab="chats">Conversas</button>
           <button class="side-tab" data-tab="files">Arquivos</button>
           <button class="side-tab" data-tab="skills">Skills</button>
+          <button class="side-tab" data-tab="behaviors">Comport.</button>
         </div>
 
         <!-- TAB: CHATS -->
@@ -112,6 +113,15 @@
             <button id="btnNewSkill" class="mini-btn">+ Nova</button>
           </div>
           <div id="skillList" class="list-container"></div>
+        </div>
+
+        <!-- TAB: BEHAVIORS (learning.db) -->
+        <div id="tab-behaviors" class="side-panel">
+          <div class="panel-toolbar">
+            <span class="muted-label">Comportamentos</span>
+            <button id="btnNewBehavior" class="mini-btn">+ Novo</button>
+          </div>
+          <div id="behaviorList" class="list-container"></div>
         </div>
       </aside>
 
@@ -172,6 +182,11 @@
                   <option value="photo">Modo: Descricao Fotografica</option>
                   <option value="raw">Modo: Direto (Original)</option>
                 </select>
+                <select id="behaviorSelect" class="mini-select" title="Menu de Comportamentos salvos em learning.db. Selecione um comportamento criado a partir de conversas ou instrucoes para aplicar automaticamente nas respostas.">
+                  <option value="">Comportamento: Padrao</option>
+                </select>
+                <button id="btnRenameActiveBehavior" class="mini-btn hidden" type="button" title="Renomear o comportamento selecionado">Renomear</button>
+                <button id="btnDeleteActiveBehavior" class="mini-btn unload-btn hidden" type="button" title="Excluir o comportamento selecionado">Excluir</button>
                 <span class="hint-text">Enter envia | Shift+Enter nova linha</span>
               </div>
               <div class="composer-right-tools">
@@ -189,7 +204,7 @@
           <button class="insp-tab active" data-tab="editor">Projeto</button>
           <button class="insp-tab" data-tab="terminal">Terminal</button>
           <button class="insp-tab" data-tab="ollama">Ollama Log</button>
-          <button class="insp-tab" data-tab="hardware">Hardware</button>
+          <button class="insp-tab" data-tab="hardware">Configuracoes</button>
           <button id="btnExpandInspector" class="mini-btn expand-btn" title="Expandir ou restaurar painel">Expandir</button>
         </div>
 
@@ -340,42 +355,100 @@
           </div>
 
           <div class="hw-section">
-            <h4>Modo Multi-Modelo (Especialistas)</h4>
+            <div class="label-row" style="margin-bottom:8px;">
+              <h4 style="margin-bottom:0;">Modo Multi-Modelo (Orquestracao e Subtarefas)</h4>
+              <span id="mmStatusBadge" class="mm-status-badge off">Desativado</span>
+            </div>
+
             <label class="field-label" style="margin-bottom:8px;">
               <span class="label-row">
                 <span style="display:flex;align-items:center;gap:6px;">
                   <input id="cfgMultiEnabled" type="checkbox" style="width:auto;" />
                   <span>Ativar colaboracao multi-modelo</span>
                 </span>
-                <span class="help-tip" tabindex="0" data-tip="Permite que o modelo principal trabalhe em conjunto com outros modelos locais especialistas (codigo, visao e pesquisa) usando delegacao automatica e roteamento visual.">?</span>
+                <span class="help-tip" tabindex="0" data-tip="Ativa o roteamento automatico entre especialistas (Codigo, Visao, Pesquisa e Planejamento) e o gerenciamento inteligente de VRAM para subtarefas.">?</span>
               </span>
             </label>
-            <div class="form-grid" style="grid-template-columns: 1fr;">
+
+            <div id="mmPlanCard" class="mm-plan-card">
+              <div class="mm-plan-head">
+                <span id="mmPlanMode" class="mm-plan-mode">Calculando plano de VRAM...</span>
+                <span id="mmPlanMetrics" class="mm-plan-metrics"></span>
+              </div>
+              <div id="mmPlanRec" class="mm-plan-rec">Ajuste os especialistas abaixo para ver a recomendacao automatica de modelos ativos.</div>
+            </div>
+
+            <div class="form-grid" style="margin-top:8px;">
               <label class="field-label">
                 <span class="label-row">
-                  <span>Especialista Codigo (coder)</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo acionado para criar, refatorar e editar arquivos de codigo (HTML, CSS, JS, Python) diretamente no disco. Recomendado: qwen2.5-coder:14b.">?</span>
+                  <span>Estrategia de VRAM</span>
+                  <span class="help-tip" tabindex="0" data-tip="Auto decide sozinho entre 1 modelo (handoff seguro) ou 2 modelos simultaneos conforme sua VRAM total. Sequencial prioriza modelos grandes (14B-56B). Simultaneo mantem ate 2-3 modelos leves quentes na VRAM para troca instantanea e subtarefas paralelas.">?</span>
+                </span>
+                <select id="cfgMultiStrategy">
+                  <option value="auto">Auto (Recomendado)</option>
+                  <option value="sequential">Sequencial (1 modelo / Economia VRAM)</option>
+                  <option value="concurrent">Simultaneo (Ate 2-3 modelos na VRAM)</option>
+                </select>
+              </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Modelos Ativos na VRAM</span>
+                  <span class="help-tip" tabindex="0" data-tip="Define quantos modelos podem ficar carregados ao mesmo tempo no Ollama (OLLAMA_MAX_LOADED_MODELS). Em 16 GB VRAM, recomenda-se Auto (1 para modelos 27B-56B, ou 2 para modelos 7B-9B).">?</span>
+                </span>
+                <select id="cfgMaxLoadedModels">
+                  <option value="0">Automatico (por VRAM)</option>
+                  <option value="1">1 modelo (Seguro / Pesados)</option>
+                  <option value="2">2 modelos (Troca rapida)</option>
+                  <option value="3">3 modelos (Multi-GPU leve)</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field-label" style="margin-top:8px;">
+              <span class="label-row">
+                <span>Limite de Subtarefas por Turno</span>
+                <span class="help-tip" tabindex="0" data-tip="Maximo de subtarefas delegadas a especialistas em um mesmo pedido complexo (ex: Pesquisa + Planejamento + Codigo). Padrao: 3.">?</span>
+              </span>
+              <input id="cfgMaxSubtasks" type="number" min="1" max="6" value="3" />
+            </label>
+
+            <div class="mm-roles-grid">
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Codigo (coder)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Especialista para criar, refatorar e editar arquivos de codigo diretamente no disco.">?</span>
                 </span>
                 <select id="cfgCoderModel"></select>
               </label>
 
               <label class="field-label">
                 <span class="label-row">
-                  <span>Especialista Visao (vision)</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo multimodal acionado automaticamente quando voce anexa imagens ou pede analise de screenshots. Recomendado: gemma4:12b.">?</span>
+                  <span>Visao (vision)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Especialista multimodal acionado automaticamente quando voce anexa imagens ou captura tela.">?</span>
                 </span>
                 <select id="cfgVisionModel"></select>
               </label>
 
               <label class="field-label">
                 <span class="label-row">
-                  <span>Especialista Pesquisa (research)</span>
-                  <span class="help-tip" tabindex="0" data-tip="Modelo acionado para pesquisar na web com o navegador integrado e sintetizar dados reais. Recomendado: qwen3.5:9b.">?</span>
+                  <span>Pesquisa (research)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Especialista leve/rapido para pesquisar na web com o navegador headless integrado.">?</span>
                 </span>
                 <select id="cfgResearchModel"></select>
               </label>
+
+              <label class="field-label">
+                <span class="label-row">
+                  <span>Planejamento e Revisao (planner)</span>
+                  <span class="help-tip" tabindex="0" data-tip="Especialista rapido acionado para dividir tarefas complexas em etapas, planejar arquitetura e revisar codigo antes da entrega.">?</span>
+                </span>
+                <select id="cfgPlannerModel"></select>
+              </label>
             </div>
-            <button id="btnSaveMultiModel" class="primary-btn full-btn" style="margin-top:10px;">Salvar Multi-Modelo</button>
+
+            <button id="btnSaveMultiModel" class="primary-btn full-btn" style="margin-top:10px;">Salvar e Aplicar Multi-Modelo</button>
+            <div id="mmApplyStatus" class="muted-label" style="margin-top:6px;"></div>
           </div>
 
           <div class="hw-section">
@@ -424,9 +497,22 @@
               </div>
               <div class="model-tips-tabs">
                 <button class="tips-tab active" data-cat="popular" type="button">Populares</button>
+                <button class="tips-tab" data-cat="image_gen" type="button">Criacao de Imagem</button>
                 <button class="tips-tab" data-cat="code" type="button">Codigo</button>
                 <button class="tips-tab" data-cat="vision" type="button">Visao</button>
                 <button class="tips-tab" data-cat="reasoning" type="button">Raciocinio</button>
+              </div>
+              <div class="pull-row" style="margin-top:2px;">
+                <input id="ollamaSearchInput" type="text" placeholder="Buscar no ollama.com..." style="flex:1;" />
+                <select id="ollamaSearchFilter" class="mini-select" title="Filtrar categoria na busca do Ollama">
+                  <option value="all">Todos</option>
+                  <option value="image_gen">Criacao de Imagem</option>
+                  <option value="vision">Visao</option>
+                  <option value="code">Codigo</option>
+                  <option value="reasoning">Raciocinio</option>
+                  <option value="tools">Ferramentas</option>
+                </select>
+                <button id="btnSearchOllamaModels" class="mini-btn accent" type="button">Buscar</button>
               </div>
               <div id="modelTipsList" class="model-tips-list">
                 <div class="muted-label">Carregando recomendacoes...</div>
@@ -434,7 +520,7 @@
             </div>
 
             <div class="pull-row">
-              <input id="pullModelInput" type="text" placeholder="ex: qwen3.5:9b, gemma4:12b, deepseek-r1:14b" />
+              <input id="pullModelInput" type="text" placeholder="ex: qwen3.5:9b, gemma4:12b, x/z-image-turbo" />
               <button id="btnPullModel" class="mini-btn accent">Baixar</button>
             </div>
             <button id="btnUpdateAllModels" class="mini-btn full-btn" style="margin-top:8px;">Atualizar Todos os Modelos Instalados</button>
@@ -442,6 +528,13 @@
               <a href="#" id="linkOllamaLibrary" class="ext-link">Catalogo oficial Ollama: ollama.com/library</a>
             </div>
             <div id="pullStatus" class="muted-label" style="margin-top:6px;"></div>
+
+            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+              <h4 style="margin-bottom:6px;">Modelos Instalados no Ollama</h4>
+              <div id="installedOllamaModelsList" class="hf-installed-list">
+                <div class="muted-label">Carregando modelos instalados...</div>
+              </div>
+            </div>
           </div>
         </div>
       </aside>
@@ -470,6 +563,33 @@
       <div class="modal-actions">
         <button id="btnCancelSkill" class="mini-btn">Cancelar</button>
         <button id="btnConfirmSkill" class="primary-btn">Criar Skill</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: NEW / EDIT BEHAVIOR -->
+  <div id="behaviorModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3 id="behaviorModalTitle">Criar Novo Comportamento</h3>
+      <label>Nome do Comportamento (aparecera no menu)
+        <input id="behNameInput" type="text" placeholder="ex: Estilo Danilo, Fotografo Editorial" />
+      </label>
+      <label>Arquivo de Conversa (sem limite de tamanho — suporta milhoes de caracteres)
+        <div class="pull-row">
+          <input id="behFilePathInput" type="text" placeholder="C:\caminho\conversa.txt ou .json / .pdf / .docx" style="flex:1;" />
+          <button id="btnPickBehaviorFile" class="mini-btn" type="button">Escolher Arquivo</button>
+        </div>
+      </label>
+      <label>Descricao curta (opcional)
+        <input id="behDescInput" type="text" placeholder="Resumo breve de quando usar este comportamento..." />
+      </label>
+      <label>Instrucoes / Orientacoes (opcional se informar arquivo; obrigatorio sem arquivo)
+        <textarea id="behInstrInput" rows="6" placeholder="Descreva o comportamento desejado ou deixe em branco para extrair automaticamente 100% do arquivo..."></textarea>
+      </label>
+      <div id="behCreateStatus" class="muted-label"></div>
+      <div class="modal-actions">
+        <button id="btnCancelBehavior" class="mini-btn" type="button">Cancelar</button>
+        <button id="btnConfirmBehavior" class="primary-btn" type="button">Criar Comportamento</button>
       </div>
     </div>
   </div>

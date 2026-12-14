@@ -68,6 +68,31 @@ def init_learning_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_turn_digests_conv
                 ON conversation_turn_digests (conversation_id, turn_index);
+
+            CREATE TABLE IF NOT EXISTS behaviors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                instructions_z BLOB NOT NULL,
+                source_file TEXT NOT NULL DEFAULT '',
+                source_chars INTEGER NOT NULL DEFAULT 0,
+                chunks_processed INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS behavior_traits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                behavior_id TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'padrao',
+                trait_text TEXT NOT NULL,
+                weight INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_behavior_traits_bid
+                ON behavior_traits (behavior_id);
             """
         )
 
@@ -171,6 +196,7 @@ def get_stats() -> dict[str, int]:
         dislikes = c.execute("SELECT COUNT(*) FROM feedback WHERE rating < 0").fetchone()[0]
         lessons = c.execute("SELECT COUNT(*) FROM lessons").fetchone()[0]
         checkpoints = c.execute("SELECT COUNT(*) FROM conversation_checkpoints").fetchone()[0]
+        behaviors = c.execute("SELECT COUNT(*) FROM behaviors").fetchone()[0]
         comp_row = c.execute(
             "SELECT COALESCE(SUM(raw_bytes), 0), COALESCE(SUM(compressed_bytes), 0) FROM conversation_checkpoints"
         ).fetchone()
@@ -179,6 +205,7 @@ def get_stats() -> dict[str, int]:
             "dislikes": dislikes,
             "lessons": lessons,
             "checkpoints": checkpoints,
+            "behaviors": behaviors,
             "context_raw_bytes": int(comp_row[0] or 0),
             "context_compressed_bytes": int(comp_row[1] or 0),
         }
@@ -490,6 +517,234 @@ def build_conversation_context_block(conversation_id: str) -> str:
         "Use este resumo como parametro do que ja foi feito e continue exatamente do ultimo ponto sem repetir etapas concluidas:\n"
         f"{cp['summary']}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Behavior Profiles & Distilled Traits (stored compressed in learning.db)
+# ---------------------------------------------------------------------------
+
+def _slugify_behavior_id(name: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9_-]+", "-", (name or "").strip().lower()).strip("-")
+    return s[:48] or f"comp-{uuid.uuid4().hex[:8]}"
+
+
+def save_behavior(
+    name: str,
+    instructions: str,
+    description: str = "",
+    traits: list[dict[str, Any]] | None = None,
+    source_file: str = "",
+    source_chars: int = 0,
+    chunks_processed: int = 0,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Create or update a named behavior profile and its distilled traits in learning.db."""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Informe um nome para o comportamento.")
+    clean_instr = (instructions or "").strip()
+    clean_desc = (description or "").strip() or _condense_text(clean_instr, 140)
+    instr_z = _compress_text(clean_instr)
+    now = time.time()
+
+    with _conn() as c:
+        existing = c.execute(
+            "SELECT id FROM behaviors WHERE LOWER(name) = LOWER(?)",
+            (clean_name,),
+        ).fetchone()
+        if existing:
+            bid = existing["id"]
+            c.execute(
+                """
+                UPDATE behaviors
+                SET name = ?, description = ?, instructions_z = ?, source_file = ?,
+                    source_chars = ?, chunks_processed = ?, enabled = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    clean_name,
+                    clean_desc,
+                    instr_z,
+                    source_file,
+                    int(source_chars or 0),
+                    int(chunks_processed or 0),
+                    1 if enabled else 0,
+                    now,
+                    bid,
+                ),
+            )
+            c.execute("DELETE FROM behavior_traits WHERE behavior_id = ?", (bid,))
+        else:
+            bid = _slugify_behavior_id(clean_name)
+            if c.execute("SELECT 1 FROM behaviors WHERE id = ?", (bid,)).fetchone():
+                bid = f"{bid}-{uuid.uuid4().hex[:4]}"
+            c.execute(
+                """
+                INSERT INTO behaviors (
+                    id, name, description, instructions_z, source_file,
+                    source_chars, chunks_processed, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bid,
+                    clean_name,
+                    clean_desc,
+                    instr_z,
+                    source_file,
+                    int(source_chars or 0),
+                    int(chunks_processed or 0),
+                    1 if enabled else 0,
+                    now,
+                    now,
+                ),
+            )
+
+        for t in traits or []:
+            if not isinstance(t, dict):
+                continue
+            tt = str(t.get("trait_text") or t.get("text") or "").strip()
+            if not tt:
+                continue
+            cat = str(t.get("category") or "padrao").strip().lower()[:32]
+            w = int(t.get("weight") or 1)
+            c.execute(
+                """
+                INSERT INTO behavior_traits (behavior_id, category, trait_text, weight, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (bid, cat, tt[:400], max(1, w), now),
+            )
+
+    return get_behavior(bid) or {"id": bid, "name": clean_name}
+
+
+def list_behaviors() -> list[dict[str, Any]]:
+    with _conn() as c:
+        rows = c.execute(
+            """
+            SELECT b.*,
+                   (SELECT COUNT(*) FROM behavior_traits bt WHERE bt.behavior_id = b.id) AS traits_count
+            FROM behaviors b
+            ORDER BY b.updated_at DESC
+            """
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            instr = _decompress_text(r["instructions_z"])
+            out.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "description": r["description"],
+                    "instructions": instr,
+                    "source_file": r["source_file"],
+                    "source_chars": int(r["source_chars"] or 0),
+                    "chunks_processed": int(r["chunks_processed"] or 0),
+                    "traits_count": int(r["traits_count"] or 0),
+                    "compressed_bytes": len(r["instructions_z"] or b""),
+                    "enabled": bool(r["enabled"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                }
+            )
+        return out
+
+
+def get_behavior(bid_or_name: str) -> dict[str, Any] | None:
+    key = (bid_or_name or "").strip()
+    if not key:
+        return None
+    with _conn() as c:
+        row = c.execute(
+            "SELECT * FROM behaviors WHERE id = ? OR LOWER(name) = LOWER(?)",
+            (key, key),
+        ).fetchone()
+        if not row:
+            return None
+        t_rows = c.execute(
+            "SELECT id, category, trait_text, weight FROM behavior_traits WHERE behavior_id = ? ORDER BY weight DESC, id ASC",
+            (row["id"],),
+        ).fetchall()
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"],
+            "instructions": _decompress_text(row["instructions_z"]),
+            "source_file": row["source_file"],
+            "source_chars": int(row["source_chars"] or 0),
+            "chunks_processed": int(row["chunks_processed"] or 0),
+            "compressed_bytes": len(row["instructions_z"] or b""),
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "traits": [dict(t) for t in t_rows],
+        }
+
+
+def update_behavior(
+    bid: str,
+    name: str | None = None,
+    description: str | None = None,
+    instructions: str | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any] | None:
+    cur = get_behavior(bid)
+    if not cur:
+        return None
+    new_name = (name if name is not None else cur["name"]).strip() or cur["name"]
+    new_desc = (description if description is not None else cur["description"]).strip()
+    new_instr = (instructions if instructions is not None else cur["instructions"]).strip()
+    new_en = cur["enabled"] if enabled is None else bool(enabled)
+    with _conn() as c:
+        clash = c.execute(
+            "SELECT id FROM behaviors WHERE LOWER(name) = LOWER(?) AND id != ?",
+            (new_name, cur["id"]),
+        ).fetchone()
+        if clash:
+            raise ValueError(f"Ja existe outro comportamento com o nome '{new_name}'.")
+        c.execute(
+            """
+            UPDATE behaviors
+            SET name = ?, description = ?, instructions_z = ?, enabled = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_name, new_desc, _compress_text(new_instr), 1 if new_en else 0, time.time(), cur["id"]),
+        )
+    return get_behavior(cur["id"])
+
+
+def delete_behavior(bid: str) -> bool:
+    cur = get_behavior(bid)
+    if not cur:
+        return False
+    with _conn() as c:
+        c.execute("DELETE FROM behavior_traits WHERE behavior_id = ?", (cur["id"],))
+        c.execute("DELETE FROM behaviors WHERE id = ?", (cur["id"],))
+    return True
+
+
+def build_behavior_prompt_section(bid_or_name: str) -> str:
+    """Build high-priority system-prompt instructions to fully embody the active learned behavior."""
+    b = get_behavior(bid_or_name)
+    if not b or not b.get("enabled"):
+        return ""
+    lines = [
+        f"## PRIORIDADE MAXIMA — COMPORTAMENTO ATIVO: {b['name']}",
+        "REGRA OBRIGATORIA DE IDENTIDADE E FALA:",
+        "- Responda SEMPRE 100% no padrao, jeito de falar, personalidade, ritmo, vocabulario, expressoes, pontuacao e girias (quando fizerem parte do perfil) deste comportamento — totalmente igual a como esse comportamento responderia na pratica.",
+        "- NUNCA volte para o tom formal, neutro, institucional ou robotico de assistente padrao.",
+        "- Se o perfil usar linguagem informal, girias, abreviacoes, humor, sarcasmo ou respostas curtas/longas especificas, reproduza isso fielmente em TODAS as falas.",
+        "- Ao cumprir tarefas ou usar ferramentas, execute o trabalho com precisao, mas redija TODA a resposta final com a voz exata deste comportamento.",
+        "",
+        "### Perfil do Comportamento:",
+        b["instructions"],
+    ]
+    traits = b.get("traits") or []
+    if traits:
+        lines.append("\n### Tracos, Girias e Padroes Obrigatorios:")
+        for t in traits[:18]:
+            lines.append(f"- [{t['category']}]: {t['trait_text']}")
+    return "\n".join(lines)
 
 
 def build_learning_prompt_section() -> str:

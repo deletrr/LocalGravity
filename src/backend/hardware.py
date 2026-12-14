@@ -307,20 +307,43 @@ def start_ollama_optimized(force_restart: bool = False) -> dict[str, Any]:
     # - NUM_PARALLEL=1 avoids doubling KV cache reservation in VRAM
     # - MAX_LOADED_MODELS=1 frees VRAM immediately when switching models
     # - SCHED_SPREAD=1 spreads layers evenly across multiple GPUs (e.g. 2x 8GB = 16GB VRAM)
-    env["OLLAMA_NUM_PARALLEL"] = "1"
-    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    # Dynamic Multi-Model slot policy:
+    # - Single model or heavy sequential mode -> MAX_LOADED_MODELS=1, NUM_PARALLEL=1 (max VRAM per model)
+    # - Multi-Model concurrent/auto fitting 2 models -> MAX_LOADED_MODELS=2..3, NUM_PARALLEL=2 (instant handoff & parallel subtasks)
+    max_loaded_env = 1
+    num_parallel_env = 1
+    if cfg.get("multi_model_enabled", False):
+        strat = str(cfg.get("multi_model_strategy") or "auto").lower()
+        cfg_ml = int(cfg.get("max_loaded_models") or 0)
+        if strat == "concurrent":
+            max_loaded_env = max(2, min(cfg_ml or 2, 3))
+            num_parallel_env = 2
+        elif strat == "auto" and cfg_ml != 1:
+            if cfg_ml >= 2:
+                max_loaded_env = min(cfg_ml, 3)
+                num_parallel_env = 2
+            else:
+                # Allow 2 loaded models only when total VRAM >= 14 GB so light/medium specialists stay hot
+                snap_gpus = get_gpu_stats()
+                tot_vram_gb = sum(g.get("vram_total_mb", 0) for g in snap_gpus) / 1024.0
+                if tot_vram_gb >= 14.0:
+                    max_loaded_env = 2
+                    num_parallel_env = 2
+    env["OLLAMA_NUM_PARALLEL"] = str(num_parallel_env)
+    env["OLLAMA_MAX_LOADED_MODELS"] = str(max_loaded_env)
     env["OLLAMA_KEEP_ALIVE"] = str(cfg.get("keep_alive", "15m"))
-    env["OLLAMA_GPU_OVERHEAD"] = "268435456"
+    # Reserve 640 MiB overhead per GPU so multimodal vision encoders (mtmd) never hit cudaMalloc OOM on GPU 0
+    env["OLLAMA_GPU_OVERHEAD"] = "671088640"
 
     gpus = get_gpu_stats()
     if len(gpus) > 1:
         env["OLLAMA_SCHED_SPREAD"] = "1"
-        # Asymmetric per-GPU fit target: GPU 0 drives Windows display (~1280 MiB headroom),
-        # secondary headless GPUs keep only 256 MiB margin to maximize GPU layer offload!
-        targets = ["1280"] + ["256"] * (len(gpus) - 1)
+        # Asymmetric per-GPU fit target: GPU 0 drives Windows display (~540 MiB) + mtmd vision encoder (~500-800 MiB),
+        # so give GPU 0 1850 MiB headroom and secondary GPUs 512 MiB to prevent CUDA0 OOM/GGML_ASSERT crashes!
+        targets = ["1850"] + ["512"] * (len(gpus) - 1)
         env["LLAMA_ARG_FIT_TARGET"] = ",".join(targets)
     else:
-        env["LLAMA_ARG_FIT_TARGET"] = "1024"
+        env["LLAMA_ARG_FIT_TARGET"] = "1536"
     # Let Ollama auto-discover all GPUs natively without CUDA_VISIBLE_DEVICES override warning
     env.pop("CUDA_VISIBLE_DEVICES", None)
 
@@ -415,6 +438,7 @@ def compute_optimal_options(
     model_name: str,
     cfg: dict[str, Any],
     precise: bool = False,
+    has_images: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Dynamically tune num_ctx, num_batch, num_thread and sampling for small, medium, heavy, and ultra-heavy models."""
     snap = get_hardware_snapshot()
@@ -423,6 +447,7 @@ def compute_optimal_options(
         snap = get_hardware_snapshot(force=True)
         total_vram = float(snap.get("total_vram_gb") or 0.0)
     phys_cores = int(snap.get("cpu_cores_physical") or 4)
+    logical_cores = int(snap.get("cpu_cores_logical") or phys_cores)
     model_gb = get_model_size_gb(model_name, cfg.get("ollama_url"))
 
     cfg_ctx = int(cfg.get("num_ctx", 16384))
@@ -435,24 +460,28 @@ def compute_optimal_options(
     is_small = model_gb > 0 and model_gb <= 6.5
 
     if is_ultra_heavy:
-        # Ultra-heavy hybrid GPU+RAM model (e.g. 50B+ / 34GB on 16GB VRAM): lean KV cache + 256 batch to avoid RAM thrash
-        num_ctx = min(cfg_ctx, 8192)
+        # Ultra-heavy hybrid GPU+RAM model (e.g. 50B+ / 34GB on 16GB VRAM): lean KV cache + 256 batch + safe VRAM headroom for mtmd
+        num_ctx = min(cfg_ctx, 4096 if has_images else 6144)
         num_batch = 256
+        eff_thread = min(cfg_thread, max(phys_cores, 8))
         profile = f"ultra-pesado ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
     elif is_heavy:
-        # Heavy hybrid GPU+RAM model (e.g. 24B-32B on 16GB VRAM): keep KV lean so max layers stay in VRAM
-        num_ctx = min(cfg_ctx, 8192)
-        num_batch = 512
+        # Heavy hybrid GPU+RAM model (e.g. 24B-32B on 16GB VRAM): keep KV lean so max layers & vision projector fit in VRAM
+        num_ctx = min(cfg_ctx, 6144 if has_images else 8192)
+        num_batch = 384
+        eff_thread = min(cfg_thread, max(phys_cores + 2, 10))
         profile = f"pesado ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
     elif is_small:
         # Fast compact model (<=6.5GB): full context + aggressive batch prefill on GPU
         num_ctx = cfg_ctx
         num_batch = 1536
+        eff_thread = min(cfg_thread, max(phys_cores, logical_cores - 2))
         profile = f"leve ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
     else:
         # Medium model fitting 100% in multi-GPU VRAM (7B-14B)
         num_ctx = cfg_ctx
         num_batch = 1024
+        eff_thread = min(cfg_thread, max(phys_cores, logical_cores - 2))
         profile = f"padrao ({model_gb:.1f}GB, ctx={num_ctx}, batch={num_batch})"
 
     temp = min(cfg_temp, 0.2) if precise else cfg_temp
@@ -463,7 +492,7 @@ def compute_optimal_options(
         "repeat_penalty": 1.05,
         "num_ctx": num_ctx,
         "num_batch": num_batch,
-        "num_thread": max(2, cfg_thread),
+        "num_thread": max(2, eff_thread),
     }
     if 0 <= raw_num_gpu < 999:
         options["num_gpu"] = raw_num_gpu
@@ -530,6 +559,38 @@ def unload_models(model_name: str | None = None, url: str | None = None) -> dict
     }
 
 
+def delete_ollama_model(model_name: str, url: str | None = None) -> dict[str, Any]:
+    """Delete an installed model from the Ollama server via DELETE /api/delete."""
+    global _MODELS_CACHE_TS
+    name = (model_name or "").strip()
+    if not name:
+        return {"ok": False, "error": "Informe o nome do modelo para excluir."}
+    base = (url or load_config().get("ollama_url", "http://127.0.0.1:11434")).rstrip("/")
+    local = _is_local_ollama_url(base)
+
+    # Unload from VRAM first if currently running
+    try:
+        running = list_running_models(base)
+        if any(rm.get("name") == name for rm in running):
+            unload_models(name, base)
+    except Exception:
+        pass
+
+    try:
+        with httpx.Client(trust_env=not local, timeout=httpx.Timeout(30.0, connect=4.0)) as client:
+            r = client.request("DELETE", f"{base}/api/delete", json={"model": name, "name": name})
+            if r.status_code not in (200, 204):
+                return {"ok": False, "error": f"Erro ao excluir '{name}': HTTP {r.status_code} {r.text[:220]}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Falha ao comunicar com Ollama para excluir '{name}': {e}"}
+
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE_TS = 0.0
+    log_ollama_activity(f"[MODELO] Modelo excluido do Ollama: {name}")
+    get_hardware_snapshot(force=True)
+    return {"ok": True, "deleted": name, "message": f"Modelo '{name}' excluido com sucesso."}
+
+
 _OLLAMA_RECS_LOCK = threading.Lock()
 _OLLAMA_RECS_TS = 0.0
 _OLLAMA_RECS_DATA: dict[str, Any] | None = None
@@ -540,6 +601,11 @@ _OLLAMA_CURATED_RECS: dict[str, list[dict[str, str]]] = {
         {"id": "gemma4:12b", "note": "Multimodal (visao + texto) com excelente qualidade geral."},
         {"id": "llama3.3", "note": "Modelo de uso geral da Meta muito forte em dialogo e instrucoes."},
         {"id": "dolphin3", "note": "Modelo aberto da familia Dolphin para instrucoes diretas."},
+    ],
+    "image_gen": [
+        {"id": "x/z-image-turbo", "note": "Geracao de imagens rapida no Ollama (Z-Image Turbo, tag image)."},
+        {"id": "x/flux2-klein:4b", "note": "FLUX.2 Klein 4B — geracao de imagens compacta no Ollama."},
+        {"id": "x/flux2-klein", "note": "FLUX.2 Klein — familia de geracao de imagens da Black Forest Labs no Ollama."},
     ],
     "code": [
         {"id": "qwen2.5-coder:14b", "note": "Especialista em programacao, refatoracao e criacao de projetos."},
@@ -562,8 +628,101 @@ _OLLAMA_CURATED_RECS: dict[str, list[dict[str, str]]] = {
 }
 
 
+def _parse_ollama_cards(html: str, only_image_gen: bool = False, limit: int = 12) -> list[dict[str, str]]:
+    import re
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for a in soup.select('a[href^="/library/"], a[href^="/x/"]'):
+        href = str(a.get("href") or "").strip()
+        if href.startswith("/library/"):
+            name = href[len("/library/") :].strip("/")
+            if "/" in name:
+                continue
+        elif href.startswith("/x/"):
+            rest = href[len("/x/") :].strip("/")
+            if not rest or "/" in rest:
+                continue
+            name = f"x/{rest}"
+        else:
+            continue
+        if not name or name in seen:
+            continue
+
+        full_text = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+        p = a.find("p")
+        desc = re.sub(r"\s+", " ", p.get_text(" ", strip=True)) if p else full_text
+        if only_image_gen:
+            low = (name + " " + full_text).lower()
+            is_img = (
+                "image-generation" in low
+                or "image generation" in low
+                or "text-to-image" in low
+                or any(k in name.lower() for k in ("z-image", "flux", "sdxl", "stable-diffusion"))
+                or (name.startswith("x/") and re.search(r"\bimage\b", low))
+            )
+            if not is_img:
+                continue
+        seen.add(name)
+        out.append({"id": name, "note": (desc or "Modelo na biblioteca oficial Ollama.")[:135]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_ollama_library(query: str = "", category: str = "all") -> dict[str, Any]:
+    """Search ollama.com live with optional filter for image generation models."""
+    q = (query or "").strip()
+    cat = (category or "all").strip().lower()
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    try:
+        with httpx.Client(headers={"User-Agent": "LocalGravity/1.0"}, timeout=httpx.Timeout(7.0, connect=3.5), follow_redirects=True) as client:
+            if cat == "image_gen":
+                urls = [("https://ollama.com/search", {"q": f"{q} image generation".strip()}), ("https://ollama.com/x", {})]
+                if q:
+                    urls.insert(0, ("https://ollama.com/search", {"q": q}))
+                for u, params in urls:
+                    r = client.get(u, params=params)
+                    if r.status_code == 200:
+                        for item in _parse_ollama_cards(r.text, only_image_gen=True, limit=12):
+                            if q and q.lower() not in (item["id"] + " " + item["note"]).lower():
+                                continue
+                            if item["id"] not in seen:
+                                seen.add(item["id"])
+                                results.append(item)
+            else:
+                params: dict[str, str] = {}
+                if q:
+                    params["q"] = q
+                if cat in ("vision", "tools", "thinking", "embedding"):
+                    params["c"] = cat
+                elif cat == "code" and not q:
+                    params["q"] = "coder"
+                elif cat == "reasoning" and not q:
+                    params["c"] = "thinking"
+                r = client.get("https://ollama.com/search", params=params)
+                if r.status_code == 200:
+                    for item in _parse_ollama_cards(r.text, only_image_gen=False, limit=12):
+                        if item["id"] not in seen:
+                            seen.add(item["id"])
+                            results.append(item)
+    except Exception:
+        pass
+
+    if not results and cat in _OLLAMA_CURATED_RECS:
+        for item in _OLLAMA_CURATED_RECS[cat]:
+            if not q or q.lower() in (item["id"] + " " + item["note"]).lower():
+                results.append(dict(item))
+
+    return {"ok": True, "query": q, "category": cat, "models": results}
+
+
 def fetch_ollama_recommendations(force: bool = False) -> dict[str, Any]:
-    """Fetch popular Ollama models live from ollama.com/library (cached 15 min) with curated categories."""
+    """Fetch popular and image-generation Ollama models live from ollama.com (cached 15 min)."""
     global _OLLAMA_RECS_TS, _OLLAMA_RECS_DATA
     now = time.time()
     if not force:
@@ -572,35 +731,33 @@ def fetch_ollama_recommendations(force: bool = False) -> dict[str, Any]:
                 return dict(_OLLAMA_RECS_DATA)
 
     live_popular: list[dict[str, str]] = []
+    live_image_gen: list[dict[str, str]] = []
     try:
-        import re
-        from bs4 import BeautifulSoup
-
-        with httpx.Client(headers={"User-Agent": "LocalGravity/1.0"}, timeout=httpx.Timeout(6.0, connect=3.0), follow_redirects=True) as client:
+        with httpx.Client(headers={"User-Agent": "LocalGravity/1.0"}, timeout=httpx.Timeout(6.5, connect=3.0), follow_redirects=True) as client:
             r = client.get("https://ollama.com/library", params={"sort": "popular"})
             if r.status_code == 200:
-                soup = BeautifulSoup(r.text, "html.parser")
-                seen: set[str] = set()
-                for a in soup.select('a[href^="/library/"]'):
-                    name = str(a.get("href") or "").replace("/library/", "").strip("/")
-                    if not name or "/" in name or name in seen:
-                        continue
-                    seen.add(name)
-                    p = a.find("p")
-                    desc = re.sub(r"\s+", " ", p.get_text(" ", strip=True)) if p else "Modelo popular na biblioteca oficial Ollama."
-                    live_popular.append({"id": name, "note": desc[:130]})
-                    if len(live_popular) >= 6:
-                        break
+                live_popular = _parse_ollama_cards(r.text, only_image_gen=False, limit=6)
+
+            seen_img: set[str] = set()
+            for u, params in (("https://ollama.com/search", {"q": "image generation"}), ("https://ollama.com/x", {})):
+                ri = client.get(u, params=params)
+                if ri.status_code == 200:
+                    for item in _parse_ollama_cards(ri.text, only_image_gen=True, limit=8):
+                        if item["id"] not in seen_img:
+                            seen_img.add(item["id"])
+                            live_image_gen.append(item)
     except Exception:
         pass
 
     cats = {k: list(v) for k, v in _OLLAMA_CURATED_RECS.items()}
     if live_popular:
         cats["popular"] = live_popular
+    if live_image_gen:
+        cats["image_gen"] = live_image_gen
 
     payload = {
         "ok": True,
-        "source_status": "live" if live_popular else "fallback",
+        "source_status": "live" if (live_popular or live_image_gen) else "fallback",
         "updated_at": now,
         "categories": cats,
     }

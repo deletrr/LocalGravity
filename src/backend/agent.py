@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
@@ -16,6 +18,31 @@ from .config import load_config
 # Active run cancellation & approval events
 ACTIVE_RUNS: dict[str, asyncio.Event] = {}
 PENDING_APPROVALS: dict[str, dict[str, Any]] = {}
+
+
+def _resize_image_b64_for_model(b64_str: str, max_edge: int = 1024) -> str:
+    """Downscale oversized high-res photos before sending to Ollama mtmd vision encoder to prevent CUDA0 OOM."""
+    if not b64_str:
+        return b64_str
+    try:
+        from PIL import Image, ImageOps
+
+        raw = base64.b64decode(b64_str)
+        img = Image.open(io.BytesIO(raw))
+        img = ImageOps.exif_transpose(img)
+        w, h = img.size
+        if max(w, h) <= max_edge and len(raw) <= 650_000:
+            return b64_str
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        if max(w, h) > max_edge:
+            scale = max_edge / float(max(w, h))
+            img = img.resize((max(64, int(w * scale)), max(64, int(h * scale))), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=86, optimize=True)
+        return base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:
+        return b64_str
 
 
 def cancel_run(run_id: str) -> bool:
@@ -35,7 +62,13 @@ def resolve_approval(approval_id: str, approved: bool) -> bool:
     return True
 
 
-def _build_system_prompt(workspace: str, execution_mode: str, extra: str = "", cfg: dict[str, Any] | None = None) -> str:
+def _build_system_prompt(
+    workspace: str,
+    execution_mode: str,
+    extra: str = "",
+    cfg: dict[str, Any] | None = None,
+    behavior_block: str = "",
+) -> str:
     cfg = cfg or load_config()
     skills_section = skills_manager.build_skills_prompt_section()
     memories = database.search_memory("")[:8]
@@ -53,7 +86,8 @@ def _build_system_prompt(workspace: str, execution_mode: str, extra: str = "", c
             f"- `coder` ({cfg.get('coder_model') or 'auto'}): especialista em programar, refatorar e editar HTML/CSS/JS/Python diretamente nos arquivos.\n"
             f"- `vision` ({cfg.get('vision_model') or 'auto'}): especialista em analisar imagens e screenshots.\n"
             f"- `research` ({cfg.get('research_model') or 'auto'}): especialista em pesquisa web com navegador integrado.\n"
-            "Use `delegate_to_specialist` quando uma subtarefa se beneficiar de outro modelo especialista (por exemplo, delegar edicao pesada de codigo para `coder` ou analise visual para `vision`)."
+            f"- `planner` ({cfg.get('planner_model') or 'auto'}): especialista rapido em planejar arquitetura, dividir subtarefas e revisar codigo.\n"
+            "Use `delegate_to_specialist` quando uma subtarefa se beneficiar de outro modelo especialista (o LocalGravity gerencia a VRAM e a troca de modelos automaticamente)."
         )
 
     media_lines: list[str] = []
@@ -75,8 +109,20 @@ def _build_system_prompt(workspace: str, execution_mode: str, extra: str = "", c
         else "Modo AGENTE COMPLETO: você tem acesso real a ferramentas de arquivos, edição, PowerShell/SO, GUI, screenshots, pesquisa na internet e skills. Use-as proativamente para cumprir o pedido com precisão!"
     )
 
-    prompt = f"""Você é o **LocalGravity**, um assistente agêntico local de altíssima capacidade rodando 100% no computador do usuário.
-Responda sempre no idioma do usuário (geralmente Português do Brasil), de forma clara, objetiva e completa.
+    style_rule = (
+        "7. **Fidelidade total ao Comportamento Ativo**: siga 100% o estilo, personalidade, vocabulario, ritmo e girias definidos no Comportamento Ativo acima. Nao neutralize a fala para tom corporativo/robotico."
+        if behavior_block
+        else (
+            "7. **Estilo da resposta final (curta, direta e sem emojis)**:\n"
+            "   - Responda de forma enxuta e objetiva, sem emojis.\n"
+            "   - Liste apenas em topicos curtos quais arquivos foram criados ou alterados e o que mudou em cada um (3 a 8 linhas no total).\n"
+            "   - Nao repita codigo-fonte longo nem despeje arrays/dados extensos na resposta final."
+        )
+    )
+    behavior_header = f"{behavior_block}\n\n---\n\n" if behavior_block else ""
+
+    prompt = f"""{behavior_header}Você é o **LocalGravity**, um assistente agêntico local rodando 100% no computador do usuário.
+Responda sempre no idioma do usuário (geralmente Português do Brasil).
 
 ## Ambiente Atual
 - Sistema Operacional: Windows
@@ -91,10 +137,8 @@ Responda sempre no idioma do usuário (geralmente Português do Brasil), de form
 4. **Baixar assets de verdade**: se o usuario pedir para baixar imagens, icones, bibliotecas ou arquivos para o projeto, use `download_file` e salve em pastas locais do projeto (ex: `assets/img/`) usando caminhos relativos (`./assets/img/...`), que funcionam normalmente abrindo o HTML no navegador.
 5. **Pesquisa real**: para dados atualizados, tabelas ou paginas dinamicas (JavaScript), use `browser_search_and_read` ou `browser_open`. Nunca invente dados ficticios.
 6. **Controle do SO e Skills**: use `run_command`, `get_system_info`, `open_app_or_url`, `take_screenshot`, `gui_action` e `read_skill` quando relevantes.
-7. **Estilo da resposta final (curta, direta e sem emojis)**:
-   - Responda de forma enxuta e objetiva, sem emojis.
-   - Liste apenas em topicos curtos quais arquivos foram criados ou alterados e o que mudou em cada um (3 a 8 linhas no total).
-   - Nao repita codigo-fonte longo nem despeje arrays/dados extensos na resposta final.
+{style_rule}
+8. **Comportamentos somente sob pedido explicito**: NUNCA crie ou salve comportamentos de forma autonoma; apenas crie um comportamento quando o usuario pedir explicitamente.
 {skills_section}
 {mem_section}
 {learning_section}
@@ -117,6 +161,7 @@ SLASH_COMMANDS = {
     "/corrigir",
     "/resumir",
     "/descrever",
+    "/comportamento",
 }
 
 
@@ -180,18 +225,28 @@ def _analyze_prompt_intent(prompt: str, slash_cmds: set[str] | list[str], has_im
             low,
         )
     )
+    wants_behavior_create = bool(
+        "/comportamento" in slash_cmds
+        or re.search(
+            r"\b(crie|criar|gere|gerar|monte|montar|adicione|adicionar|faca|fazer)\s+(um\s+|o\s+|novo\s+)?comportamento\b",
+            low,
+        )
+    )
     wants_file_create = bool(
         {"/criar", "/editar"} & slash_cmds
-        or re.search(
-            r"\b(crie|criar|gere|gerar|salve|salvar|escreva|faca)\s+(uma?\s+)?(novo\s+)?(arquivo|script|codigo|site|pagina|landing|html|css|js|python|json|csv|planilha|documento|relatorio|markdown|readme|pdf|txt)\b",
-            low,
+        or (
+            not wants_behavior_create
+            and re.search(
+                r"\b(crie|criar|gere|gerar|salve|salvar|escreva|faca)\s+(uma?\s+)?(novo\s+)?(arquivo|script|codigo|site|pagina|landing|html|css|js|python|json|csv|planilha|documento|relatorio|markdown|readme|pdf|txt)\b",
+                low,
+            )
         )
     )
     wants_code_change = bool(
         wants_file_create
         or {"/editar", "/criar", "/corrigir", "/clonar-design"} & slash_cmds
         or (
-            not (wants_image_gen or wants_video_gen or wants_audio_gen)
+            not (wants_image_gen or wants_video_gen or wants_audio_gen or wants_behavior_create)
             and re.search(
                 r"\b(crie|criar|edite|editar|altere|alterar|atualize|atualizar|adicione|adicionar|remova|remover|corrija|corrigir|refatore|refatorar|construa|gere|implemente|modifique)\b",
                 low,
@@ -226,6 +281,7 @@ def _analyze_prompt_intent(prompt: str, slash_cmds: set[str] | list[str], has_im
         "image_gen": wants_image_gen,
         "video_gen": wants_video_gen,
         "audio_gen": wants_audio_gen,
+        "behavior_create": wants_behavior_create,
         "debug": wants_debug,
         "review": wants_review,
         "plan": wants_plan,
@@ -263,10 +319,18 @@ def _build_slash_directives(cmds: set[str], intent: dict[str, bool]) -> str:
             lines.append("- ACAO /resumir: Entregue um resumo ultra-objetivo em topicos curtos destacando apenas fatos essenciais e conclusoes.")
         if "/descrever" in cmds:
             lines.append("- ACAO /descrever: Faca uma descricao fotografica e visual completa, tecnica e objetiva de todos os elementos visiveis na imagem ou documento anexado.")
+        if "/comportamento" in cmds:
+            lines.append("- ACAO /comportamento: Chame `create_behavior(name=..., file_path=..., instructions=...)` usando o nome pedido pelo usuario e o caminho completo do arquivo (lido 100% sem limite de tamanho).")
 
     # Autonomous decision directives when user did not explicitly type a slash command
     auto_hints: list[str] = []
     if not cmds:
+        if intent.get("behavior_create"):
+            auto_hints.append(
+                "O usuario pediu para criar um comportamento: chame obrigatoriamente `create_behavior(name=..., file_path=..., instructions=...)` "
+                "usando exatamente o nome pedido no prompt. Se houver um arquivo de conversa (mesmo com milhoes de caracteres), passe o caminho diretamente "
+                "em `file_path` SEM tentar ler o arquivo antes com `read_file`, pois `create_behavior` le 100% do arquivo sem limite de tamanho."
+            )
         if intent.get("image_gen"):
             auto_hints.append("O usuario pediu para criar/gerar uma imagem: use `generate_image` (modelo predefinido de imagem) e referencie o arquivo salvo.")
         if intent.get("video_gen"):
@@ -327,6 +391,7 @@ async def run_agent_stream(
     attachments: list[dict[str, Any]] | None = None,
     execution_mode: str | None = None,
     prompt_mode: str | None = None,
+    behavior_id: str | None = None,
 ) -> AsyncGenerator[str, None]:
     cfg = load_config()
     ollama_url = cfg.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
@@ -334,6 +399,7 @@ async def run_agent_stream(
     p_mode = (prompt_mode or cfg.get("prompt_mode") or "standard").strip().lower()
     if p_mode not in ("standard", "photo", "raw"):
         p_mode = "standard"
+    active_behavior = (behavior_id if behavior_id is not None else cfg.get("active_behavior_id") or "").strip()
     max_steps = int(cfg.get("max_steps", 20))
 
     run_id = uuid.uuid4().hex[:10]
@@ -379,35 +445,62 @@ async def run_agent_stream(
     if "/descrever" in slash_cmds and p_mode == "standard":
         p_mode = "photo"
     intent = _analyze_prompt_intent(clean_user_prompt, slash_cmds, bool(images_b64), bool(attachments))
+    if "/comportamento" in slash_cmds:
+        intent["behavior_create"] = True
+    if intent.get("behavior_create") and mode != "chat_only":
+        p_mode = "standard"
     clean_mode = "/limpo" in slash_cmds
     direct_visual_or_raw = p_mode in ("photo", "raw")
     multi_enabled = bool(cfg.get("multi_model_enabled", True)) and mode != "chat_only" and not direct_visual_or_raw
     if direct_visual_or_raw:
         max_steps = 1
 
-    # Auto-route to the best specialist model when Multi-Model is enabled
+    # Auto-route to the best specialist model when Multi-Model is enabled (with VRAM-aware slot handoff)
     active_model = model
+    mm_plan = multi_model.compute_multi_model_plan(cfg) if multi_enabled else None
     if multi_enabled:
         if intent["vision"]:
             v_model = multi_model._resolve_specialist_model("vision", cfg)
             if v_model and v_model != active_model:
                 active_model = v_model
-                yield sse("status", {"message": f"Roteando para especialista visual ({active_model})..."})
+                yield sse("status", {"message": f"Multi-Modelo: roteando para especialista visual ({active_model})..."})
+        elif (intent["plan"] or intent["review"]) and not intent["code_change"] and not intent["web"]:
+            p_model = multi_model._resolve_specialist_model("planner", cfg)
+            if p_model and p_model != active_model:
+                active_model = p_model
+                yield sse("status", {"message": f"Multi-Modelo: roteando para especialista de planejamento ({active_model})..."})
         elif intent["code_change"] and not intent["web"]:
             c_model = multi_model._resolve_specialist_model("coder", cfg)
             if c_model and c_model != active_model:
                 active_model = c_model
-                yield sse("status", {"message": f"Roteando para especialista em codigo ({active_model})..."})
+                yield sse("status", {"message": f"Multi-Modelo: roteando para especialista em codigo ({active_model})..."})
         elif intent["web"] and not intent["code_change"]:
             r_model = multi_model._resolve_specialist_model("research", cfg)
             if r_model and r_model != active_model:
                 active_model = r_model
-                yield sse("status", {"message": f"Roteando para especialista em pesquisa ({active_model})..."})
+                yield sse("status", {"message": f"Multi-Modelo: roteando para especialista em pesquisa ({active_model})..."})
+
+        # Ensure VRAM slot is prepared cleanly before switching models
+        slot_res = await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg)
+        if slot_res.get("unloaded"):
+            yield sse("status", {"message": f"VRAM otimizada: descarregado {', '.join(slot_res['unloaded'])} para carregar {active_model}..."})
 
     # Dynamic performance tuning for small, medium and heavy models (e.g. 9B vs 14B vs 26B+)
-    options, perf_profile = hardware.compute_optimal_options(active_model, cfg, precise=(intent["technical"] or p_mode == "photo"))
+    use_precise = (intent["technical"] or p_mode == "photo") and not (active_behavior and not intent["code_change"] and not intent["debug"])
+    model_gb = hardware.get_model_size_gb(active_model, ollama_url)
+    is_heavy_model = model_gb > 12.0
+    options, perf_profile = hardware.compute_optimal_options(
+        active_model,
+        cfg,
+        precise=use_precise,
+        has_images=bool(images_b64),
+    )
+    if active_behavior and not use_precise:
+        # Allow natural persona expression (slang, cadence, informal tone) instead of overly stiff sampling
+        options["temperature"] = max(float(options.get("temperature", 0.3)), 0.6)
+        options["top_p"] = 0.92
     hardware.log_ollama_activity(
-        f"[TURNO] Modelo={active_model} | ModoPrompt={p_mode} | Perfil={perf_profile} | Preciso={intent['technical'] or p_mode == 'photo'} | Acoes={sorted(slash_cmds) or 'auto'}"
+        f"[TURNO] Modelo={active_model} | ModoPrompt={p_mode} | Comportamento={active_behavior or 'padrao'} | Perfil={perf_profile} | Preciso={use_precise} | Acoes={sorted(slash_cmds) or 'auto'}"
     )
 
     # Cooperative Multi-Model Pipeline when /equipe or /clonar-design or research+code combo is requested
@@ -516,28 +609,63 @@ async def run_agent_stream(
 
     if multi_enabled and ("/equipe" in slash_cmds or "/clonar-design" in slash_cmds or (has_url_or_web and has_code_action)):
         r_model = multi_model._resolve_specialist_model("research", cfg)
+        p_model = multi_model._resolve_specialist_model("planner", cfg)
         c_model = multi_model._resolve_specialist_model("coder", cfg)
+        subtasks_queue: list[dict[str, Any]] = []
         if has_url_or_web and r_model:
-            call_id = uuid.uuid4().hex[:8]
-            yield sse("status", {"message": f"Equipe Multi-Modelo [1/2]: Especialista Pesquisa ({r_model}) coletando dados..."})
-            yield sse("tool_start", {"id": call_id, "name": "multi_model:research", "arguments": {"model": r_model, "task": clean_user_prompt[:180]}})
-            r_task = (
-                f"Colete os dados reais, estrutura visual ou informacoes atualizadas na internet para ajudar a cumprir este pedido:\n{clean_user_prompt}\n"
-                "Use `browser_open` se houver URL ou `browser_search_and_read` para pesquisar. Retorne fatos reais, paleta/estrutura (se design) e URLs."
+            subtasks_queue.append(
+                {
+                    "role": "research",
+                    "model": r_model,
+                    "task": (
+                        f"Colete os dados reais, estrutura visual ou informacoes atualizadas na internet para ajudar a cumprir este pedido:\n{clean_user_prompt}\n"
+                        "Use `browser_open` se houver URL ou `browser_search_and_read` para pesquisar. Retorne fatos reais, paleta/estrutura (se design) e URLs."
+                    ),
+                }
             )
-            r_res = await asyncio.to_thread(multi_model.run_specialist_subagent, "research", r_task, workspace)
-            r_out = r_res.get("output") if r_res.get("ok") else f"ERRO: {r_res.get('error')}"
-            rec = {"id": call_id, "name": f"multi_model:research ({r_model})", "arguments": {"role": "research"}, "ok": bool(r_res.get("ok")), "output": str(r_out)}
-            all_tool_records.append(rec)
-            yield sse("tool_result", rec)
-            if r_res.get("ok"):
-                pre_context_notes.append(str(r_out))
+        if ("/equipe" in slash_cmds or intent["plan"]) and has_code_action and p_model and p_model != c_model:
+            subtasks_queue.append(
+                {
+                    "role": "planner",
+                    "model": p_model,
+                    "task": (
+                        f"Inspecione rapidamente o workspace e crie um plano enxuto (max 6 passos) listando os arquivos exatos a criar/alterar para:\n{clean_user_prompt}"
+                    ),
+                }
+            )
 
-        # Hand off to Coder specialist as active model for the actual file creation/editing phase
+        if subtasks_queue:
+            exec_mode_txt = "em paralelo" if (mm_plan and mm_plan.get("parallel_subtasks") and len(subtasks_queue) > 1) else "em fila segura de VRAM"
+            yield sse("status", {"message": f"Equipe Multi-Modelo: executando {len(subtasks_queue)} subtarefa(s) ({exec_mode_txt})..."})
+            call_ids: list[str] = []
+            for st in subtasks_queue:
+                cid_st = uuid.uuid4().hex[:8]
+                call_ids.append(cid_st)
+                yield sse(
+                    "tool_start",
+                    {"id": cid_st, "name": f"multi_model:{st['role']}", "arguments": {"model": st["model"], "task": clean_user_prompt[:180]}},
+                )
+            batch_res = await asyncio.to_thread(multi_model.run_subtasks_batch, subtasks_queue, workspace, cfg)
+            for st, cid_st, b_res in zip(subtasks_queue, call_ids, batch_res):
+                b_out = b_res.get("output") if b_res.get("ok") else f"ERRO: {b_res.get('error')}"
+                rec = {
+                    "id": cid_st,
+                    "name": f"multi_model:{st['role']} ({st['model']})",
+                    "arguments": {"role": st["role"]},
+                    "ok": bool(b_res.get("ok")),
+                    "output": str(b_out),
+                }
+                all_tool_records.append(rec)
+                yield sse("tool_result", rec)
+                if b_res.get("ok"):
+                    pre_context_notes.append(str(b_out))
+
+        # Hand off cleanly to Coder specialist with VRAM preparation before applying edits
         if has_code_action and c_model:
             active_model = c_model
+            await asyncio.to_thread(multi_model.prepare_model_slot, active_model, cfg)
             options, perf_profile = hardware.compute_optimal_options(active_model, cfg, precise=True)
-            yield sse("status", {"message": f"Equipe Multi-Modelo [2/2]: Especialista Codigo ({c_model}) aplicando no workspace..."})
+            yield sse("status", {"message": f"Equipe Multi-Modelo [Entrega]: Especialista Codigo ({c_model}) aplicando no workspace..."})
 
     # Build message history using ultra-compact SQLite checkpoint (learning.db) to relieve VRAM/KV cache
     full_history = database.get_messages(conversation_id)
@@ -554,21 +682,22 @@ async def run_agent_stream(
             )
             cp_block = learning_db.build_conversation_context_block(conversation_id)
 
+    behavior_block = learning_db.build_behavior_prompt_section(active_behavior) if active_behavior else ""
     ollama_messages: list[dict[str, Any]] = []
     if p_mode == "photo":
-        sys_txt = _build_photo_system_prompt()
-        if cp_block:
-            sys_txt = sys_txt + "\n\n" + cp_block
+        sys_txt = "\n\n".join(filter(None, [behavior_block, _build_photo_system_prompt(), cp_block]))
         ollama_messages.append({"role": "system", "content": sys_txt})
     elif p_mode == "standard":
         extra_prompt = "\n\n".join(
             filter(None, [cfg.get("system_prompt_extra", ""), cp_block, _build_slash_directives(slash_cmds, intent)])
         )
-        sys_prompt = _build_system_prompt(workspace, mode, extra_prompt, cfg=cfg)
+        sys_prompt = _build_system_prompt(workspace, mode, extra_prompt, cfg=cfg, behavior_block=behavior_block)
         ollama_messages.append({"role": "system", "content": sys_prompt})
-    elif cp_block:
-        # Raw mode: no LocalGravity rules, only a minimal resume parameter when conversation is long
-        ollama_messages.append({"role": "user", "content": cp_block})
+    else:
+        if behavior_block:
+            ollama_messages.append({"role": "system", "content": behavior_block})
+        if cp_block:
+            ollama_messages.append({"role": "user", "content": cp_block})
 
     if cp_block and len(full_history) > 4:
         # Only send the last 3 messages (prev user + prev assistant + current user) since older turns are in checkpoint
@@ -579,14 +708,21 @@ async def run_agent_stream(
     else:
         history = full_history[-4:]
 
+    img_max_edge = 1024 if is_heavy_model else 1536
+    current_has_img = bool(images_b64)
     for idx, m in enumerate(history):
         content_txt = m["content"]
         # Keep previous turn concise while preserving current user prompt in full
         if idx < len(history) - 1 and len(content_txt) > 2200:
             content_txt = content_txt[:2000] + "\n... [mensagem anterior compactada]"
         msg: dict[str, Any] = {"role": m["role"], "content": content_txt}
-        if m.get("images") and idx >= len(history) - 2:
-            msg["images"] = m["images"]
+        if m.get("images"):
+            is_last = idx == len(history) - 1
+            is_prev = idx == len(history) - 2
+            # On heavy models (>12GB), avoid re-encoding older images when the current turn already has one or is text-only
+            include_imgs = is_last or (is_prev and not current_has_img and not is_heavy_model)
+            if include_imgs:
+                msg["images"] = [_resize_image_b64_for_model(b, max_edge=img_max_edge) for b in m["images"]]
         ollama_messages.append(msg)
 
     # Inject attached documents / code / audio extracted text into current turn context
@@ -623,10 +759,13 @@ async def run_agent_stream(
     turn_started = time.perf_counter()
     total_eval_tokens = 0
     total_eval_ns = 0
+    oom_retries = 0
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
-            for step in range(1, max_steps + 1):
+            step = 0
+            while step < max_steps:
+                step += 1
                 if cancel_event.is_set():
                     yield sse("status", {"message": "Geração interrompida pelo usuário."})
                     break
@@ -639,12 +778,14 @@ async def run_agent_stream(
                     "options": options,
                 }
                 if mode != "chat_only" and not direct_visual_or_raw:
-                    if cfg.get("multi_model_enabled", True):
-                        payload["tools"] = tools.OLLAMA_TOOL_SCHEMAS
-                    else:
-                        payload["tools"] = [
-                            s for s in tools.OLLAMA_TOOL_SCHEMAS if s["function"]["name"] != "delegate_to_specialist"
-                        ]
+                    allow_multi = bool(cfg.get("multi_model_enabled", True))
+                    allow_create_behavior = bool(intent.get("behavior_create"))
+                    payload["tools"] = [
+                        s
+                        for s in tools.OLLAMA_TOOL_SCHEMAS
+                        if (allow_multi or s["function"]["name"] != "delegate_to_specialist")
+                        and (allow_create_behavior or s["function"]["name"] != "create_behavior")
+                    ]
 
                 step_content = ""
                 step_thinking = ""
@@ -674,20 +815,23 @@ async def run_agent_stream(
 
                 yield sse("status", {"message": f"Processando... (passo {step})"})
 
+                stream_error = ""
+                should_retry_oom = False
+                err_body = ""
+                resp_status = 200
+
                 async with client.stream("POST", f"{ollama_url}/api/chat", json=payload) as resp:
+                    resp_status = resp.status_code
                     if resp.status_code != 200:
                         err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                        # Auto-fallback on CUDA/VRAM out-of-memory for heavy models (e.g. 26B+)
-                        if "out of memory" in err_body.lower() and options.get("num_ctx", 8192) > 8192:
-                            options.pop("num_gpu", None)
-                            options["num_ctx"] = 8192
-                            hardware.log_ollama_activity(
-                                f"[OOM FALLBACK] {active_model} excedeu VRAM — tentando novamente com auto-offload GPU+RAM e num_ctx=8192"
-                            )
-                            yield sse("status", {"message": f"Ajustando {active_model} para GPU+RAM (num_ctx=8192)..."})
-                            continue
-                        # Some models don't support native tools parameter -> retry without tools
-                        if "does not support tools" in err_body.lower() and "tools" in payload:
+                        low_err = err_body.lower()
+                        is_vram_crash = any(
+                            k in low_err
+                            for k in ("out of memory", "cudamalloc", "mtmd", "allocate", "terminated", "0xc0000409", "exit status", "eof")
+                        )
+                        if is_vram_crash and oom_retries < 2:
+                            should_retry_oom = True
+                        elif "does not support tools" in low_err and "tools" in payload:
                             payload.pop("tools", None)
                             async with client.stream("POST", f"{ollama_url}/api/chat", json=payload) as resp2:
                                 async for line in resp2.aiter_lines():
@@ -696,6 +840,9 @@ async def run_agent_stream(
                                     if not line.strip():
                                         continue
                                     chunk = json.loads(line)
+                                    if chunk.get("error"):
+                                        stream_error = str(chunk["error"])
+                                        break
                                     msg_c = chunk.get("message", {})
                                     if msg_c.get("thinking"):
                                         step_thinking += msg_c["thinking"]
@@ -717,6 +864,9 @@ async def run_agent_stream(
                             if not line.strip():
                                 continue
                             chunk = json.loads(line)
+                            if chunk.get("error"):
+                                stream_error = str(chunk["error"])
+                                break
                             msg_c = chunk.get("message", {})
                             if msg_c.get("thinking"):
                                 step_thinking += msg_c["thinking"]
@@ -734,6 +884,36 @@ async def run_agent_stream(
                                 hardware.log_ollama_activity(
                                     f"[OLLAMA] {active_model} passo {step}: {chunk['eval_count']} tokens ({tps:.1f} tok/s)"
                                 )
+
+                if stream_error:
+                    low_se = stream_error.lower()
+                    if any(k in low_se for k in ("out of memory", "cudamalloc", "mtmd", "allocate", "terminated", "eof")) and oom_retries < 2:
+                        should_retry_oom = True
+                        err_body = stream_error
+                    else:
+                        yield sse("error", {"message": f"Erro do Ollama: {stream_error}"})
+                        break
+
+                if should_retry_oom:
+                    oom_retries += 1
+                    options.pop("num_gpu", None)
+                    new_ctx = 4096 if oom_retries == 1 else 2048
+                    new_edge = 768 if oom_retries == 1 else 512
+                    options["num_ctx"] = min(int(options.get("num_ctx", new_ctx)), new_ctx)
+                    options["num_batch"] = 128
+                    for om in ollama_messages:
+                        if om.get("images"):
+                            om["images"] = [_resize_image_b64_for_model(b, max_edge=new_edge) for b in om["images"]]
+                    hardware.log_ollama_activity(
+                        f"[OOM/MTMD FALLBACK #{oom_retries}] {active_model}: {err_body[:120]} -> tentando com ctx={options['num_ctx']}, batch=128, img={new_edge}px"
+                    )
+                    yield sse(
+                        "status",
+                        {"message": f"Ajustando VRAM para {active_model} (tentativa {oom_retries}: ctx={options['num_ctx']}, img {new_edge}px)..."},
+                    )
+                    await asyncio.sleep(1.5)
+                    step -= 1
+                    continue
 
                 if cancel_event.is_set():
                     final_assistant_text += step_content
@@ -826,7 +1006,12 @@ async def run_agent_stream(
                         finally:
                             PENDING_APPROVALS.pop(approval_id, None)
 
-                    if not approved:
+                    if tname == "create_behavior" and not intent.get("behavior_create"):
+                        result = {
+                            "ok": False,
+                            "error": "A criacao de comportamentos e bloqueada de forma autonoma e so pode ocorrer quando solicitada explicitamente pelo usuario.",
+                        }
+                    elif not approved:
                         result = {"ok": False, "error": "Execução recusada pelo usuário."}
                     else:
                         result = await asyncio.to_thread(tools.execute_tool, tname, targs, workspace)
@@ -846,6 +1031,14 @@ async def run_agent_stream(
                     all_tool_records.append(record)
                     hardware.log_ollama_activity(f"[TOOL] {tname} -> {'OK' if record['ok'] else 'ERRO'}")
                     yield sse("tool_result", record)
+                    if tname == "create_behavior" and record["ok"]:
+                        yield sse(
+                            "behaviors_updated",
+                            {
+                                "behavior_id": result.get("behavior_id", ""),
+                                "behavior_name": result.get("behavior_name", ""),
+                            },
+                        )
 
                     tool_msg: dict[str, Any] = {
                         "role": "tool",

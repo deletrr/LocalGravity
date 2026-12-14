@@ -51,6 +51,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "workspace": str(Path.home() / "Desktop"),
     "execution_mode": "auto",  # "auto" | "confirm" | "chat_only"
     "prompt_mode": "standard",  # "standard" | "photo" | "raw"
+    "active_behavior_id": "",
     "max_steps": 20,
     "temperature": 0.3,
     "num_ctx": 16384,
@@ -61,9 +62,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kv_cache_type": "q8_0",
     "auto_start_ollama": True,
     "multi_model_enabled": True,
+    "multi_model_strategy": "auto",  # "auto" | "sequential" | "concurrent"
+    "max_loaded_models": 0,  # 0 = Auto (computed from VRAM) | 1 | 2 | 3
+    "max_subtasks": 3,
     "coder_model": "qwen2.5-coder:14b",
     "vision_model": "gemma4:12b",
     "research_model": "qwen3.5:9b",
+    "planner_model": "",
     "image_gen_model": "",
     "video_gen_model": "",
     "audio_gen_model": "",

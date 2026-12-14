@@ -1047,6 +1047,104 @@ html, body {
   color: var(--muted);
   word-break: break-all;
 }
+
+.behavior-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px;
+}
+.behavior-card.active {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.behavior-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.behavior-card-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.behavior-card-meta {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.behavior-card-desc {
+  font-size: 11px;
+  color: var(--text);
+  line-height: 1.35;
+}
+.behavior-card-actions {
+  display: flex;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+/* MULTI-MODEL ORCHESTRATOR PANEL */
+.mm-status-badge {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+}
+.mm-status-badge.on {
+  background: rgba(34, 197, 94, 0.14);
+  color: var(--green);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+.mm-status-badge.off {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+.mm-plan-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mm-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.mm-plan-mode {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.mm-plan-metrics {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.mm-plan-rec {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.mm-roles-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 7px;
+  margin-top: 8px;
+}
 .pull-row input { flex: 1; }
 
 /* MODAL */

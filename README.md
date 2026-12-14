@@ -64,6 +64,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
   - **Conversas**: historico completo salvo em SQLite (`data/localgravity.db`).
   - **Arquivos**: explorador de pastas do workspace com abertura direta no editor.
   - **Skills**: lista de skills em `skills/` com ativacao/desativacao individual, edicao e criacao de novas skills.
+  - **Comportamentos**: gerenciamento de perfis comportamentais salvos em `data/learning.db`, criados diretamente pelo chat ou a partir de arquivos de conversa de **qualquer tamanho (milhoes de caracteres sem truncamento)**, selecionaveis no menu rapido da barra de envio.
 - **Area Central (Chat Agencial)**:
   - Streaming em tempo real, blocos de codigo com botao **Copiar**, cards colapsaveis de ferramentas executadas com argumentos/saidas/diffs e menu **`+ Anexar`** multimodal completo: **Arquivos / Documentos** (PDF, Word `.docx`, Excel `.xlsx`, CSV, JSON, Markdown e codigo), **Imagens** (PNG, JPG, WebP), **Audio** (MP3, WAV, OGG, M4A, FLAC), **Video** (extracao automatica de quadros-chave para modelos visuais) e **Capturar Tela**.
   - **Acoes por Mensagem e Benchmark**: horario/timestamp em cada resposta, medidor ao vivo de **tokens por segundo (`tok/s`)** com contagem de tokens gerados, botao **Copiar**, **Resetar Prompt / Repetir** e **Curtir / Nao Curtir** (com nota opcional de ajuste).
@@ -72,7 +73,7 @@ LocalGravity e um estudio desktop agencial 100% local para Windows, inspirado na
   - **Editor**: visualizacao e edicao direta de arquivos de codigo, texto ou skills.
   - **Terminal**: console PowerShell integrado rodando no workspace ativo.
   - **Ollama Log**: console ao vivo mostrando modelos carregados na VRAM, atividade em tempo real do LocalGravity/Multi-Modelo (incluindo tokens/s) e o `server.log` oficial do Ollama, com botoes **Pausar**, **Atualizar**, **Limpar** e **Fechar Ollama**.
-  - **Hardware**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; configuracao do **Modo Multi-Modelo**; seletores de **Modelos de Criacao de Midia (Ollama)**; download e atualizacao de modelos do **Ollama** com botao **`?`** de dicas atualizadas ao vivo da biblioteca oficial (`ollama.com/library`).
+  - **Configuracoes**: telemetria em tempo real de cada GPU, CPU e RAM; configuracao de **IP local ou externo** do servidor Ollama (padrao `http://127.0.0.1:11434`); parametros de performance com baloes de ajuda `(?)`; painel avancado de **Modo Multi-Modelo (Orquestracao e Subtarefas)** com plano automatico de VRAM, limite de modelos ativos simultaneos, estrategia `Auto`/`Sequencial`/`Simultaneo` e 4 especialistas (`coder`, `vision`, `research`, `planner`); seletores de **Modelos de Criacao de Midia (Ollama)**; download, atualizacao e **exclusao de modelos instalados no Ollama**; e botao **`?`** com dicas atualizadas ao vivo e **busca com filtro de Criacao de Imagem** na biblioteca oficial (`ollama.com/library`).
 
 ---
 
@@ -102,10 +103,12 @@ O LocalGravity analisa automaticamente o seu prompt e decide sozinho quais ferra
 
 ## 5. Modo Multi-Modelo (Especialistas Cooperativos)
 
-Na aba **Hardware**, voce pode ativar a colaboracao entre modelos locais:
-- **Especialista Codigo (`coder`)**: recomendado `qwen2.5-coder:14b` — focado em ler, criar, refatorar e editar arquivos no disco.
-- **Especialista Visao (`vision`)**: recomendado `gemma4:12b` — acionado automaticamente quando voce anexa imagens ou pede analise de tela.
-- **Especialista Pesquisa (`research`)**: recomendado `qwen3.5:9b` — pesquisa na web e navega em paginas dinamicas com o navegador integrado.
+Na aba **Configuracoes**, voce pode ativar a colaboracao entre modelos locais com gerenciamento automatico de VRAM e subtarefas:
+- **Especialista Codigo (`coder`)**: focado em ler, criar, refatorar e editar arquivos no disco.
+- **Especialista Visao (`vision`)**: acionado automaticamente quando voce anexa imagens ou pede analise de tela.
+- **Especialista Pesquisa (`research`)**: pesquisa na web e navega em paginas dinamicas com o navegador integrado.
+- **Especialista Planejamento e Revisao (`planner`)**: modelo rapido para dividir tarefas complexas em etapas, planejar arquitetura e revisar codigo.
+- **Orquestracao Inteligente de VRAM**: calcula automaticamente quantos modelos podem ficar ativos simultaneamente (`1` com handoff seguro para modelos pesados 14B-56B, ou `2` simultaneos com subtarefas independentes em paralelo quando os modelos leves cabem com folga na VRAM).
 
 Quando voce pede tarefas que combinam pesquisa/clonagem web com criacao/edicao de codigo (ou usa `/equipe` e `/clonar-design`), o especialista `research` coleta os dados reais primeiro e repassa automaticamente para o especialista `coder` aplicar as alteracoes nos arquivos.
 
@@ -116,16 +119,17 @@ Quando voce pede tarefas que combinam pesquisa/clonagem web com criacao/edicao d
 O arquivo `data/learning.db` armazena duas camadas de memoria persistente:
 - **Avaliacoes e Licoes (`feedback`, `lessons`)**: todas as avaliacoes feitas nos botoes **Curtir** e **Nao Curtir** (com notas opcionais) e licoes registradas sao consultadas automaticamente a cada turno para manter padroes aprovados e evitar erros recorrentes.
 - **Checkpoints Compactados por Conversa (`conversation_checkpoints`, `conversation_turn_digests`)**: cada turno da conversa e sintetizado (objetivo inicial, arquivos tocados, acoes executadas e ultimo ponto concluido) e salvo com compressao `zlib` nivel 9 (`BLOB`), ocupando o minimo possivel de espaco em disco. Em conversas longas (>4 mensagens), o agente envia ao modelo apenas o checkpoint compacto + a janela curta das ultimas 3 mensagens, aliviando o contexto/VRAM e permitindo continuar o trabalho exatamente do ultimo ponto sem reler todo o historico. Ao usar **Resetar Prompt** ou excluir uma conversa, o checkpoint e reconstruido ou limpo automaticamente.
+- **Perfis de Comportamento (`behaviors`, `behavior_traits`)**: armazena comportamentos nomeados e seus tracos destilados (tom, estilo, vocabulario, regras e preferencias) com compressao `zlib` nivel 9. O motor `behavior_engine.py` le 100% de arquivos de conversa de qualquer tamanho (inclusive milhoes de caracteres em `.txt`, `.json`, `.jsonl`, `.md`, `.csv`, `.pdf`, `.docx`, `.html`) via streaming Map-Reduce sem cortes e disponibiliza o perfil instantaneamente no menu **Comportamentos**.
 
 ---
 
-## 7. Ferramentas Integradas (33 Ferramentas)
+## 7. Ferramentas Integradas (35 Ferramentas)
 
 - **Arquivos e Documentos**: `list_directory`, `read_file` (texto, codigo, PDF, Word `.docx`, Excel `.xlsx`, imagens), `write_file`, `edit_file` (com diff unificado), `search_files` (texto/regex), `find_files` (glob), `move_or_copy`, `delete_path`.
 - **Criacao de Midia (Acionamento Automatico)**: `generate_image`, `generate_video`, `generate_audio` — acionam automaticamente o modelo Ollama predefinido de Imagem, Video ou Audio configurado na aba Hardware sempre que qualquer modelo recebe um pedido de criacao de midia, salvando em `generated_media/` com preview inline no chat e integracao direta com criacao de sites/arquivos.
 - **Controle do Sistema Operacional (Windows)**: `run_command` (PowerShell blindado com UTF-8 automatico, traducao de `&&` para PowerShell 5.1, resolucao automatica de `cwd`, injecao de Python/venv no `PATH` e diagnostico de erros), `get_system_info`, `list_processes`, `kill_process`, `open_app_or_url`, `clipboard_get`, `clipboard_set`, `take_screenshot`, `gui_action` (mouse e teclado via PyAutoGUI).
 - **Internet e Navegador Integrado Headless**: `web_search` (cascata multi-motor: DuckDuckGo HTML, Bing HTML, DDGS-Bing e Google News RSS), `browser_open` (Playwright + Microsoft Edge headless invisivel que executa JavaScript, interage com a pagina e extrai tabelas em Markdown + DOM), `browser_search_and_read`, `fetch_webpage` (com fallback automatico para headless), `download_file`.
-- **Multi-Modelo, Skills e Aprendizado**: `delegate_to_specialist`, `list_skills`, `read_skill`, `create_skill`, `save_memory`, `search_memory`, `query_learning`, `record_lesson`.
+- **Multi-Modelo, Skills, Comportamentos e Aprendizado**: `delegate_to_specialist`, `list_skills`, `read_skill`, `create_skill`, `create_behavior`, `list_behaviors`, `save_memory`, `search_memory`, `query_learning`, `record_lesson`.
 
 ---
 

@@ -14,6 +14,9 @@ const state = {
   convFiles: [], // [{path, name, action}]
   convTasks: [], // [{id, name, label, ok, output, arguments}]
   ollamaModels: [],
+  behaviors: [],
+  editingBehaviorId: null,
+  editingBehaviorOrigFile: "",
   modelRecommendations: null,
   activeTipsCat: "popular",
 };
@@ -409,6 +412,7 @@ const SLASH_ACTIONS = [
   { cat: "Modo e Controle", cmd: "/equipe", desc: "Pipeline Multi-Modelo cooperativo (Pesquisa + Codigo juntos)" },
   { cat: "Modo e Controle", cmd: "/planejar", desc: "Analisa o projeto e cria um plano estruturado antes de editar" },
   { cat: "Modo e Controle", cmd: "/resumir", desc: "Resumo ultra-direto em topicos curtos com os pontos essenciais" },
+  { cat: "Modo e Controle", cmd: "/comportamento", desc: "Le 100% de um arquivo de conversa (sem limite) e cria um comportamento nomeado no menu" },
   { cat: "Codigo e Arquivos", cmd: "/editar", desc: "Le e edita arquivos existentes diretamente no disco (coder)" },
   { cat: "Codigo e Arquivos", cmd: "/criar", desc: "Cria arquivos e projetos completos no workspace (coder)" },
   { cat: "Codigo e Arquivos", cmd: "/corrigir", desc: "Investiga causa raiz de erros/bugs, corrige no arquivo e valida" },
@@ -509,6 +513,7 @@ async function init() {
   // Fire non-blocking initial fetches with debug logging
   refreshConversations().then(() => debugLog("refreshConversations() ok")).catch((e) => debugLog("refreshConversations() ERRO: " + e.message));
   refreshSkills().then(() => debugLog("refreshSkills() ok")).catch((e) => debugLog("refreshSkills() ERRO: " + e.message));
+  refreshBehaviors().then(() => debugLog("refreshBehaviors() ok")).catch((e) => debugLog("refreshBehaviors() ERRO: " + e.message));
   refreshModels().then(() => debugLog("refreshModels() ok")).catch((e) => debugLog("refreshModels() ERRO: " + e.message));
   refreshHardware().then(() => debugLog("refreshHardware() ok")).catch((e) => debugLog("refreshHardware() ERRO: " + e.message));
   browseFiles(state.workspace).then(() => debugLog("browseFiles() ok")).catch((e) => debugLog("browseFiles() ERRO: " + e.message));
@@ -529,6 +534,7 @@ async function loadSettings() {
   $("workspaceLabel").title = state.workspace;
   $("modeSelect").value = cfg.execution_mode || "auto";
   if ($("promptModeSelect")) $("promptModeSelect").value = cfg.prompt_mode || "standard";
+  if ($("behaviorSelect") && cfg.active_behavior_id) $("behaviorSelect").value = cfg.active_behavior_id;
 
   $("cfgOllamaUrl").value = cfg.ollama_url || "http://127.0.0.1:11434";
   $("cfgNumCtx").value = cfg.num_ctx || 16384;
@@ -538,6 +544,141 @@ async function loadSettings() {
   $("cfgMaxSteps").value = cfg.max_steps || 20;
   $("cfgKvCache").value = cfg.kv_cache_type || "q8_0";
   $("cfgMultiEnabled").checked = cfg.multi_model_enabled !== false;
+  if ($("cfgMultiStrategy")) $("cfgMultiStrategy").value = cfg.multi_model_strategy || "auto";
+  if ($("cfgMaxLoadedModels")) $("cfgMaxLoadedModels").value = String(cfg.max_loaded_models ?? 0);
+  if ($("cfgMaxSubtasks")) $("cfgMaxSubtasks").value = cfg.max_subtasks || 3;
+  refreshMultiModelPlan();
+}
+
+async function refreshMultiModelPlan() {
+  try {
+    const plan = await api("/api/multi-model/plan");
+    const badge = $("mmStatusBadge");
+    if (badge) {
+      badge.textContent = plan.enabled ? `Ativo (${plan.max_active_models} slot)` : "Desativado";
+      badge.className = "mm-status-badge " + (plan.enabled ? "on" : "off");
+    }
+    if ($("mmPlanMode")) $("mmPlanMode").textContent = plan.mode_label || "Plano Multi-Modelo";
+    if ($("mmPlanMetrics")) {
+      const modeTag = plan.parallel_subtasks ? "Paralelo" : "Sequencial";
+      $("mmPlanMetrics").textContent = `${plan.total_vram_gb}GB VRAM | ${modeTag}`;
+    }
+    if ($("mmPlanRec")) $("mmPlanRec").textContent = plan.recommendation || "";
+  } catch (_) {}
+}
+
+async function refreshBehaviors(autoSelectId = null) {
+  try {
+    const data = await api("/api/behaviors");
+    state.behaviors = data.behaviors || [];
+    const sel = $("behaviorSelect");
+    const activeId = autoSelectId !== null ? autoSelectId : (sel?.value || state.settings.active_behavior_id || "");
+
+    if (sel) {
+      sel.innerHTML = "";
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "";
+      noneOpt.textContent = "Comportamento: Padrao";
+      sel.appendChild(noneOpt);
+      state.behaviors.forEach((b) => {
+        const opt = document.createElement("option");
+        opt.value = b.id;
+        opt.textContent = `Comportamento: ${b.name}`;
+        sel.appendChild(opt);
+      });
+      if (activeId && state.behaviors.some((b) => b.id === activeId)) {
+        sel.value = activeId;
+      } else {
+        sel.value = "";
+      }
+      const hasActive = Boolean(sel.value);
+      $("btnRenameActiveBehavior")?.classList.toggle("hidden", !hasActive);
+      $("btnDeleteActiveBehavior")?.classList.toggle("hidden", !hasActive);
+    }
+
+    const listEl = $("behaviorList");
+    if (!listEl) return;
+    if (!state.behaviors.length) {
+      listEl.innerHTML = '<div class="muted-label empty-hint">Nenhum comportamento criado ainda. Clique em + Novo ou peca no chat para criar a partir de qualquer arquivo de conversa.</div>';
+      return;
+    }
+    listEl.innerHTML = "";
+    const curSel = sel ? sel.value : "";
+    state.behaviors.forEach((b) => {
+      const isActive = curSel === b.id;
+      const card = document.createElement("div");
+      card.className = "behavior-card" + (isActive ? " active" : "");
+      const charsTxt = b.source_chars > 0 ? `${Number(b.source_chars).toLocaleString("pt-BR")} chars` : "manual";
+      const meta = `${charsTxt} | ${b.traits_count || 0} tracos`;
+      card.innerHTML = `
+        <div class="behavior-card-head">
+          <span class="behavior-card-name" title="${escapeHtml(b.name)}">${escapeHtml(b.name)}</span>
+          <span class="behavior-card-meta">${escapeHtml(meta)}</span>
+        </div>
+        <div class="behavior-card-desc">${escapeHtml(b.description || "")}</div>
+        <div class="behavior-card-actions">
+          <button class="mini-btn ${isActive ? "accent" : ""}" data-act="toggle">${isActive ? "Ativo" : "Ativar"}</button>
+          <button class="mini-btn" data-act="rename">Renomear</button>
+          <button class="mini-btn" data-act="edit">Editar</button>
+          <button class="mini-btn unload-btn" data-act="delete">Excluir</button>
+        </div>
+      `;
+      card.querySelector('[data-act="toggle"]').onclick = async () => {
+        const nextId = isActive ? "" : b.id;
+        if (sel) sel.value = nextId;
+        state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify({ active_behavior_id: nextId }) });
+        refreshBehaviors(nextId);
+      };
+      card.querySelector('[data-act="rename"]').onclick = () => renameBehaviorById(b.id);
+      card.querySelector('[data-act="edit"]').onclick = () => openBehaviorModal(b);
+      card.querySelector('[data-act="delete"]').onclick = () => deleteBehaviorById(b.id);
+      listEl.appendChild(card);
+    });
+  } catch (_) {}
+}
+
+async function renameBehaviorById(bid) {
+  const target = (state.behaviors || []).find((b) => b.id === bid);
+  if (!target) return;
+  const newName = prompt("Novo nome para este comportamento:", target.name);
+  if (!newName || !newName.trim() || newName.trim() === target.name) return;
+  try {
+    await api(`/api/behaviors/${encodeURIComponent(bid)}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: newName.trim() }),
+    });
+    await refreshBehaviors($("behaviorSelect")?.value || "");
+  } catch (e) {
+    alert("Erro ao renomear comportamento: " + e.message);
+  }
+}
+
+async function deleteBehaviorById(bid) {
+  const target = (state.behaviors || []).find((b) => b.id === bid);
+  if (!target) return;
+  if (!confirm(`Excluir permanentemente o comportamento "${target.name}" de learning.db?`)) return;
+  try {
+    await api(`/api/behaviors/${encodeURIComponent(bid)}`, { method: "DELETE" });
+    const curSel = $("behaviorSelect")?.value || "";
+    if (state.settings.active_behavior_id === bid) state.settings.active_behavior_id = "";
+    await refreshBehaviors(curSel === bid ? "" : curSel);
+  } catch (e) {
+    alert("Erro ao excluir comportamento: " + e.message);
+  }
+}
+
+function openBehaviorModal(editObj = null) {
+  state.editingBehaviorId = editObj ? editObj.id : null;
+  state.editingBehaviorOrigFile = editObj ? (editObj.source_file || "") : "";
+  $("behaviorModalTitle").textContent = editObj ? `Editar Comportamento: ${editObj.name}` : "Criar Novo Comportamento";
+  $("behNameInput").value = editObj ? editObj.name : "";
+  $("behFilePathInput").value = editObj ? (editObj.source_file || "") : "";
+  $("behDescInput").value = editObj ? (editObj.description || "") : "";
+  $("behInstrInput").value = editObj ? (editObj.instructions || "") : "";
+  $("behCreateStatus").textContent = "";
+  $("btnConfirmBehavior").textContent = editObj ? "Salvar Alteracoes" : "Criar Comportamento";
+  $("behaviorModal").classList.remove("hidden");
+  $("behNameInput").focus();
 }
 
 function populateMediaModelSelects() {
@@ -588,13 +729,11 @@ async function loadModelRecommendations(force = false) {
   }
 }
 
-function renderModelTips() {
+function renderModelTipsItems(items, badgeText = "Ollama") {
   const listEl = $("modelTipsList");
-  if (!listEl || !state.modelRecommendations) return;
-  const cat = state.activeTipsCat || "popular";
-  const items = (state.modelRecommendations.categories || {})[cat] || [];
-  if (!items.length) {
-    listEl.innerHTML = '<div class="muted-label">Nenhuma recomendacao disponivel nesta categoria.</div>';
+  if (!listEl) return;
+  if (!items || !items.length) {
+    listEl.innerHTML = '<div class="muted-label">Nenhum modelo encontrado para este filtro.</div>';
     return;
   }
   listEl.innerHTML = "";
@@ -605,7 +744,7 @@ function renderModelTips() {
     btn.innerHTML = `
       <div class="tip-model-head">
         <span class="tip-model-id">${escapeHtml(item.id)}</span>
-        <span class="tip-model-badge">Ollama</span>
+        <span class="tip-model-badge">${escapeHtml(badgeText)}</span>
       </div>
       <div class="tip-model-note">${escapeHtml(item.note || "")}</div>
     `;
@@ -618,11 +757,95 @@ function renderModelTips() {
   });
 }
 
+function renderModelTips() {
+  if (!state.modelRecommendations) return;
+  const cat = state.activeTipsCat || "popular";
+  const items = (state.modelRecommendations.categories || {})[cat] || [];
+  const badge = cat === "image_gen" ? "Imagem" : "Ollama";
+  renderModelTipsItems(items, badge);
+}
+
+async function runOllamaLibrarySearch() {
+  const q = ($("ollamaSearchInput")?.value || "").trim();
+  const cat = $("ollamaSearchFilter")?.value || "all";
+  const listEl = $("modelTipsList");
+  const metaEl = $("modelTipsMeta");
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="muted-label">Buscando modelos no ollama.com...</div>';
+  try {
+    const data = await api(
+      `/api/models/search?q=${encodeURIComponent(q)}&category=${encodeURIComponent(cat)}`,
+      { timeoutMs: 15000 }
+    );
+    const labelMap = {
+      all: "Todos",
+      image_gen: "Criacao de Imagem",
+      vision: "Visao",
+      code: "Codigo",
+      reasoning: "Raciocinio",
+      tools: "Ferramentas",
+    };
+    if (metaEl) metaEl.textContent = `Busca Ollama (${labelMap[cat] || cat}): ${(data.models || []).length} resultado(s)`;
+    renderModelTipsItems(data.models || [], cat === "image_gen" ? "Imagem" : "Ollama");
+  } catch (e) {
+    listEl.innerHTML = `<div class="muted-label">Erro ao buscar modelos: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function renderInstalledOllamaModels(models) {
+  const box = $("installedOllamaModelsList");
+  if (!box) return;
+  if (!models || !models.length) {
+    box.innerHTML = '<div class="muted-label">Nenhum modelo instalado no Ollama.</div>';
+    return;
+  }
+  box.innerHTML = "";
+  models.forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "hf-inst-item";
+    const metaParts = [`${m.size_gb} GB`];
+    if (m.parameter_size) metaParts.push(m.parameter_size);
+    if (m.quantization) metaParts.push(m.quantization);
+    row.innerHTML = `
+      <div class="hf-inst-meta">
+        <span class="hf-inst-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
+        <span class="hf-inst-sub">${escapeHtml(metaParts.join(" | "))}</span>
+      </div>
+      <div class="btn-row">
+        <button class="mini-btn unload-btn" type="button">Excluir</button>
+      </div>
+    `;
+    const delBtn = row.querySelector("button");
+    delBtn.onclick = async () => {
+      if (!confirm(`Excluir permanentemente o modelo "${m.name}" (${m.size_gb} GB) do Ollama?`)) return;
+      delBtn.disabled = true;
+      delBtn.textContent = "Excluindo...";
+      $("pullStatus").textContent = `Excluindo modelo ${m.name}...`;
+      try {
+        await api("/api/models/delete", {
+          method: "POST",
+          body: JSON.stringify({ model: m.name }),
+          timeoutMs: 30000,
+        });
+        $("pullStatus").textContent = `Modelo ${m.name} excluido com sucesso.`;
+        await refreshModels();
+        await refreshHardware();
+      } catch (e) {
+        $("pullStatus").textContent = `Erro ao excluir ${m.name}: ${e.message}`;
+        delBtn.disabled = false;
+        delBtn.textContent = "Excluir";
+      }
+    };
+    box.appendChild(row);
+  });
+}
+
 function populateSpecialistSelects(models) {
   const specs = [
     { id: "cfgCoderModel", key: "coder_model" },
     { id: "cfgVisionModel", key: "vision_model" },
     { id: "cfgResearchModel", key: "research_model" },
+    { id: "cfgPlannerModel", key: "planner_model" },
   ];
   specs.forEach(({ id, key }) => {
     const sel = $(id);
@@ -656,6 +879,10 @@ async function refreshModels() {
     const prev = sel.value || state.settings.default_model;
     sel.innerHTML = "";
     if (!data.models.length) {
+      state.ollamaModels = [];
+      renderInstalledOllamaModels([]);
+      populateSpecialistSelects([]);
+      populateMediaModelSelects();
       const opt = document.createElement("option");
       opt.value = "";
       opt.textContent = data.ollama_running ? "Nenhum modelo encontrado" : "Ollama Offline...";
@@ -671,6 +898,7 @@ async function refreshModels() {
     });
     populateSpecialistSelects(data.models);
     populateMediaModelSelects();
+    renderInstalledOllamaModels(data.models);
     if (prev && data.models.some((m) => m.name === prev)) {
       sel.value = prev;
     } else {
@@ -1201,6 +1429,7 @@ async function sendMessage() {
         attachments,
         execution_mode: $("modeSelect").value,
         prompt_mode: $("promptModeSelect")?.value || "standard",
+        behavior_id: $("behaviorSelect")?.value || "",
       }),
     });
 
@@ -1267,7 +1496,10 @@ async function sendMessage() {
             browseFiles(state.currentBrowseDir);
           }
           if (payload.name === "create_skill") refreshSkills();
+          if (payload.name === "create_behavior") refreshBehaviors();
           registerConversationToolRecord(payload);
+        } else if (evType === "behaviors_updated") {
+          refreshBehaviors(payload.behavior_id || null);
         } else if (evType === "approval_required") {
           const card = document.createElement("div");
           card.className = "approval-card";
@@ -1667,6 +1899,109 @@ function bindEvents() {
     await api("/api/settings", { method: "POST", body: JSON.stringify({ prompt_mode: $("promptModeSelect").value }) });
   };
 
+  $("behaviorSelect").onchange = async () => {
+    const bid = $("behaviorSelect").value || "";
+    state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify({ active_behavior_id: bid }) });
+    refreshBehaviors(bid);
+  };
+  $("btnRenameActiveBehavior").onclick = () => {
+    const bid = $("behaviorSelect")?.value || "";
+    if (bid) renameBehaviorById(bid);
+  };
+  $("btnDeleteActiveBehavior").onclick = () => {
+    const bid = $("behaviorSelect")?.value || "";
+    if (bid) deleteBehaviorById(bid);
+  };
+
+  // Behaviors Modal (+ Novo / Escolher Arquivo / Criar em streaming sem limite de tamanho)
+  $("btnNewBehavior").onclick = () => openBehaviorModal(null);
+  $("btnCancelBehavior").onclick = () => $("behaviorModal").classList.add("hidden");
+  $("btnPickBehaviorFile").onclick = async () => {
+    let picked = null;
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_file) {
+      picked = await window.pywebview.api.pick_file();
+    } else {
+      picked = prompt("Informe o caminho completo do arquivo de conversa:", $("behFilePathInput").value || state.workspace);
+    }
+    if (picked) $("behFilePathInput").value = picked;
+  };
+  $("btnConfirmBehavior").onclick = async () => {
+    const name = $("behNameInput").value.trim();
+    const file_path = $("behFilePathInput").value.trim();
+    const description = $("behDescInput").value.trim();
+    const instructions = $("behInstrInput").value.trim();
+    if (!name) {
+      $("behCreateStatus").textContent = "Informe o nome do comportamento.";
+      return;
+    }
+    const btn = $("btnConfirmBehavior");
+    btn.disabled = true;
+    try {
+      const fileChanged = file_path && file_path !== (state.editingBehaviorOrigFile || "");
+      if (state.editingBehaviorId && !fileChanged) {
+        $("behCreateStatus").textContent = "Salvando alteracoes...";
+        await api(`/api/behaviors/${encodeURIComponent(state.editingBehaviorId)}`, {
+          method: "PUT",
+          body: JSON.stringify({ name, description, instructions }),
+        });
+        await refreshBehaviors(state.editingBehaviorId);
+        $("behaviorModal").classList.add("hidden");
+        return;
+      }
+      if (!file_path && !instructions) {
+        $("behCreateStatus").textContent = "Informe um arquivo de conversa ou escreva as instrucoes do comportamento.";
+        return;
+      }
+      $("behCreateStatus").textContent = file_path
+        ? "Iniciando leitura integral do arquivo sem limite de tamanho..."
+        : "Salvando comportamento...";
+      const resp = await fetch("/api/behaviors/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          file_path,
+          description,
+          instructions,
+          workspace: state.workspace,
+          model: $("modelSelect")?.value || "",
+        }),
+      });
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let createdId = null;
+      let errMsg = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const l of lines) {
+          if (!l.startsWith("data:")) continue;
+          try {
+            const obj = JSON.parse(l.slice(5));
+            if (obj.status) $("behCreateStatus").textContent = obj.status;
+            if (obj.error) errMsg = obj.error;
+            if (obj.done && obj.ok && obj.behavior) createdId = obj.behavior.id;
+          } catch (_) {}
+        }
+      }
+      if (errMsg) {
+        $("behCreateStatus").textContent = "Erro: " + errMsg;
+      } else if (createdId) {
+        state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify({ active_behavior_id: createdId }) });
+        await refreshBehaviors(createdId);
+        $("behaviorModal").classList.add("hidden");
+      }
+    } catch (e) {
+      $("behCreateStatus").textContent = "Erro: " + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   $("btnNewChat").onclick = createNewChat;
   $("btnSend").onclick = sendMessage;
   $("btnStop").onclick = async () => {
@@ -1875,30 +2210,58 @@ function bindEvents() {
         max_steps: Number($("cfgMaxSteps").value),
         kv_cache_type: $("cfgKvCache").value,
         multi_model_enabled: $("cfgMultiEnabled").checked,
+        multi_model_strategy: $("cfgMultiStrategy")?.value || "auto",
+        max_loaded_models: Number($("cfgMaxLoadedModels")?.value || 0),
+        max_subtasks: Number($("cfgMaxSubtasks")?.value || 3),
         coder_model: $("cfgCoderModel").value,
         vision_model: $("cfgVisionModel").value,
         research_model: $("cfgResearchModel").value,
+        planner_model: $("cfgPlannerModel")?.value || "",
       }),
     });
     state.settings = updated;
     await refreshModels();
+    await refreshMultiModelPlan();
     $("btnSaveSettings").textContent = "Configuracoes Salvas";
     setTimeout(() => ($("btnSaveSettings").textContent = "Salvar Configuracoes"), 1500);
   };
 
   $("btnSaveMultiModel").onclick = async () => {
-    const updated = await api("/api/settings", {
-      method: "POST",
-      body: JSON.stringify({
-        multi_model_enabled: $("cfgMultiEnabled").checked,
-        coder_model: $("cfgCoderModel").value,
-        vision_model: $("cfgVisionModel").value,
-        research_model: $("cfgResearchModel").value,
-      }),
-    });
-    state.settings = updated;
-    $("btnSaveMultiModel").textContent = "Multi-Modelo Salvo";
-    setTimeout(() => ($("btnSaveMultiModel").textContent = "Salvar Multi-Modelo"), 1500);
+    const btn = $("btnSaveMultiModel");
+    btn.disabled = true;
+    btn.textContent = "Aplicando Multi-Modelo...";
+    if ($("mmApplyStatus")) $("mmApplyStatus").textContent = "Calculando politica de VRAM e aplicando configuracoes...";
+    try {
+      const res = await api("/api/multi-model/apply", {
+        method: "POST",
+        body: JSON.stringify({
+          multi_model_enabled: $("cfgMultiEnabled").checked,
+          multi_model_strategy: $("cfgMultiStrategy")?.value || "auto",
+          max_loaded_models: Number($("cfgMaxLoadedModels")?.value || 0),
+          max_subtasks: Number($("cfgMaxSubtasks")?.value || 3),
+          coder_model: $("cfgCoderModel").value,
+          vision_model: $("cfgVisionModel").value,
+          research_model: $("cfgResearchModel").value,
+          planner_model: $("cfgPlannerModel")?.value || "",
+        }),
+        timeoutMs: 30000,
+      });
+      if (res.settings) state.settings = res.settings;
+      await refreshMultiModelPlan();
+      await refreshHardware();
+      if ($("mmApplyStatus")) {
+        $("mmApplyStatus").textContent = res.ollama_restarted
+          ? `Aplicado e Ollama sincronizado: ${res.message}`
+          : `Aplicado: ${res.message}`;
+      }
+      btn.textContent = "Multi-Modelo Aplicado";
+      setTimeout(() => (btn.textContent = "Salvar e Aplicar Multi-Modelo"), 1800);
+    } catch (e) {
+      if ($("mmApplyStatus")) $("mmApplyStatus").textContent = "Erro ao aplicar: " + e.message;
+      btn.textContent = "Salvar e Aplicar Multi-Modelo";
+    } finally {
+      btn.disabled = false;
+    }
   };
 
   $("btnSaveMediaModels").onclick = async () => {
@@ -1936,8 +2299,19 @@ function bindEvents() {
       document.querySelectorAll(".tips-tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.activeTipsCat = btn.dataset.cat || "popular";
+      if ($("ollamaSearchFilter")) {
+        $("ollamaSearchFilter").value = state.activeTipsCat === "popular" ? "all" : state.activeTipsCat;
+      }
       renderModelTips();
     };
+  });
+  $("btnSearchOllamaModels").onclick = runOllamaLibrarySearch;
+  $("ollamaSearchFilter").onchange = runOllamaLibrarySearch;
+  $("ollamaSearchInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runOllamaLibrarySearch();
+    }
   });
 
   // Pull Ollama model
